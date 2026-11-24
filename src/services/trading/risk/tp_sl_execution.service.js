@@ -8,6 +8,7 @@ const {
   const {
   toNumber,
 } = require("../calculations/trading_calculation.service");
+const restoredTpSlSymbols = new Set();
   
   // const toNumber = (value) => Number(value);
   
@@ -183,6 +184,7 @@ const {
     for (const symbol of symbols) {
       marketStream.requireSymbol(symbol, "tpSl");
        marketStream.requireSharedData(symbol);
+        restoredTpSlSymbols.add(symbol);
     }
   
     console.log(
@@ -190,6 +192,36 @@ const {
       symbols
     ); 
   }; 
+
+  const releaseTpSlSymbolIfUnused = async (symbol) => {
+  symbol = String(symbol).toUpperCase();
+
+  // Check whether this service owns a TP/SL subscription.
+  if (!restoredTpSlSymbols.has(symbol)) {
+    return;
+  }
+
+  const remainingPositions = await TradingPosition.count({
+    where: {
+      symbol,
+      status: "OPEN",
+    },
+  });
+
+  // Keep subscription while any position is still open.
+  if (remainingPositions > 0) {
+    return;
+  }
+
+  marketStream.releaseSymbol(symbol, "tpSl");
+  marketStream.releaseSharedData(symbol);
+
+  restoredTpSlSymbols.delete(symbol);
+
+  console.log(
+    `📴 TP/SL subscription released: ${symbol}`
+  );
+};
 
 
   // --------------------------------------------------
@@ -212,4 +244,6 @@ const {
     restoreTpSlSymbols,
     handleMarkPrice,
     checkPosition,
+    releaseTpSlSymbolIfUnused,
+
   };

@@ -1069,11 +1069,37 @@ if (connection.type === "kline") {
   ws.on("error", (error) => {
     console.error(
       `🔴 ${connection.type} connection ${connection.id} error:`,
-      error.message
+      {
+      message: error.message,
+      code: error.code,
+      errno: error.errno,
+      syscall: error.syscall,
+      address: error.address,
+      port: error.port,
+      stack: error.stack,
+    }
     );
   });
 
-  ws.on("close", () => {
+  ws.on("ping", (data) => {
+  if (connection.type === "bookTicker") {
+    console.log(
+      `📥 BOOKTICKER PING RECEIVED | ${connection.id}`,
+      data.toString("hex")
+    );
+  }
+}); 
+
+// ws.on("pong", (data) => {
+//   if (connection.type === "bookTicker") {
+//     console.log(
+//       `📤 BOOKTICKER PONG RECEIVED | ${connection.id}`,
+//       data.toString("hex")
+//     );
+//   }
+// });
+
+  ws.on("close", (code, reason) => {
     connection.socket = null;
 
     connection.subscribedSymbols.clear();
@@ -1085,7 +1111,12 @@ if (connection.type === "kline") {
 
     if (LOG_CONNECTION_EVENTS) {
       console.log(
-        `🟠 ${connection.type} connection ${connection.id} disconnected`
+        `🟠 ${connection.type} connection ${connection.id} disconnected`,
+           {
+      code,
+      reason: reason?.toString() || "No reason provided",
+      timestamp: new Date().toISOString(),
+    }
       );
     }
 

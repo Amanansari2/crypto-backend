@@ -4,7 +4,7 @@ const syncBinancePairs = require("../../services/binance/binance.sync.service");
 const startBinanceJob = () => {
   // ⏱️ daily at 12:00 AM
   cron.schedule("0 0 * * *", async () => {
-    console.log("🟡 Running Binance sync job...");
+    console.log("🟡 Running Binance sync job..."); 
 
     try {
       await syncBinancePairs();

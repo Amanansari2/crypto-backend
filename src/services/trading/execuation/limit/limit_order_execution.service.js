@@ -30,6 +30,7 @@ const {
 
 const requiredSymbols = new Set();
 const executingOrderIds = new Set();
+const checkingSymbols = new Set();
 let listenerAttached = false;
 
 // --------------------------------------------------
@@ -172,69 +173,176 @@ const shouldTriggerLimitOrder = (
 // Check all open orders
 // --------------------------------------------------
 
-const checkOpenLimitOrders = async () => {
-  const orders = await TradingOrder.findAll({
-    where: {
-      orderType: "LIMIT",
-      status: "OPEN",
-    },
-  });
+// const checkOpenLimitOrders = async () => {
+//   const orders = await TradingOrder.findAll({
+//     where: {
+//       orderType: "LIMIT",
+//       status: "OPEN",
+//     },
+//   });
 
-  for (const order of orders) {
-     // ----------------------------------------------
-  // Prevent duplicate execution
-  // ----------------------------------------------
+//   for (const order of orders) {
+//      // ----------------------------------------------
+//   // Prevent duplicate execution
+//   // ----------------------------------------------
 
-    if (executingOrderIds.has(order.id)) {
-    continue;
+//     if (executingOrderIds.has(order.id)) {
+//     continue;
+//   }
+
+//     const symbol = String(order.symbol)
+//       .trim()
+//       .toUpperCase();
+
+//     const marketData =
+//       marketStream.getMarketData(symbol);
+
+//     if (!marketData) {
+//       continue;
+//     }
+
+//     const triggered =
+//       shouldTriggerLimitOrder(
+//         order,
+//         marketData
+//       );
+
+//     if (!triggered) {
+//       continue;
+//     }
+//      // ----------------------------------------------
+//     // Mark order as executing
+//     // ----------------------------------------------
+
+//       executingOrderIds.add(order.id);
+
+//     // console.log(
+//     //   `🎯 LIMIT ORDER TRIGGERED | ${order.side} ${order.quantity} ${symbol} @ ${order.price}`
+//     // );
+
+//     try {
+//       await executeLimitOrder(
+//         order,
+//         marketData
+//       );
+//     } catch (error) {
+//       console.error(
+//         `❌ LIMIT ORDER EXECUTION FAILED | orderId=${order.id}`,
+//         error.message
+//       );
+//     } finally {
+//       executingOrderIds.delete(order.id);
+//     }
+//   }
+
+// };
+
+
+
+const checkOpenLimitOrders = async (symbol = null) => {
+  const normalizedSymbol = symbol
+    ? String(symbol).trim().toUpperCase()
+    : null;
+
+  // Prevent overlapping scans for the same symbol.
+  if (
+    normalizedSymbol &&
+    checkingSymbols.has(normalizedSymbol)
+  ) {
+    return;
   }
 
-    const symbol = String(order.symbol)
-      .trim()
-      .toUpperCase();
+  if (normalizedSymbol) {
+    checkingSymbols.add(normalizedSymbol);
+  }
 
-    const marketData =
-      marketStream.getMarketData(symbol);
+  try {
+    const where = {
+      orderType: "LIMIT",
+      status: "OPEN",
+    };
 
-    if (!marketData) {
-      continue;
+    // Only fetch orders belonging to the updated symbol.
+    if (normalizedSymbol) {
+      where.symbol = normalizedSymbol;
     }
 
-    const triggered =
-      shouldTriggerLimitOrder(
-        order,
-        marketData
-      );
+    const orders = await TradingOrder.findAll({
+      where,
+      attributes: [
+        "id",
+        "tradeId",
+        "accountId",
+        "symbol",
+        "side",
+        "quantity",
+        "price",
+        "leverage",
+        "marginMode",
+        "reduceOnly",
+        "takeProfit",
+        "stopLoss",
+        "status",
+      ],
+      order: [["id", "ASC"]],
+    });
 
-    if (!triggered) {
-      continue;
-    }
-     // ----------------------------------------------
-    // Mark order as executing
-    // ----------------------------------------------
+    for (const order of orders) {
+      if (executingOrderIds.has(order.id)) {
+        continue;
+      }
+
+      const orderSymbol = String(order.symbol)
+        .trim()
+        .toUpperCase();
+
+      const marketData =
+        marketStream.getMarketData(orderSymbol);
+
+      if (!marketData) {
+        continue;
+      }
+
+      if (!shouldTriggerLimitOrder(order, marketData)) {
+        continue;
+      }
 
       executingOrderIds.add(order.id);
 
-    // console.log(
-    //   `🎯 LIMIT ORDER TRIGGERED | ${order.side} ${order.quantity} ${symbol} @ ${order.price}`
-    // );
+      try {
+        await executeLimitOrder(order, marketData);
+      } catch (error) {
+        console.error(
+          `❌ LIMIT ORDER EXECUTION FAILED | orderId=${order.id}`,
+          error.stack || error
+        );
+      } finally {
+        executingOrderIds.delete(order.id);
+      }
+    }
+  } catch (error) {
+    console.error(
+      "❌ LIMIT ORDER SCAN FAILED",
+      {
+        symbol: normalizedSymbol || "ALL",
+        name: error.name,
+        message: error.message,
+        original: error.original?.message,
+        parent: error.parent?.message,
+        stack: error.stack,
+      }
+    );
 
-    try {
-      await executeLimitOrder(
-        order,
-        marketData
-      );
-    } catch (error) {
-      console.error(
-        `❌ LIMIT ORDER EXECUTION FAILED | orderId=${order.id}`,
-        error.message
-      );
-    } finally {
-      executingOrderIds.delete(order.id);
+    throw error;
+  } finally {
+    if (normalizedSymbol) {
+      checkingSymbols.delete(normalizedSymbol);
     }
   }
-
 };
+
+
+
 
 // --------------------------------------------------
 // Execute triggered order
@@ -781,13 +889,13 @@ const startLimitOrderExecution = async () => {
 //     );
 
       try {
-        await checkOpenLimitOrders();
+        await checkOpenLimitOrders(marketData.symbol);
       } catch (error) {
         console.error(
           "❌ Limit order execution error:",
           error.message
         );
-      }
+      }      
     }
   );
 

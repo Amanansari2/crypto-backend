@@ -17,6 +17,9 @@ const createDepthStream = ({
   SYMBOL_RELEASE_GRACE_MS,
   setManuallyDisconnected,
 }) => {
+  const resyncPromises = new Map();
+const resyncRetryTimers = new Map();
+const resyncRetryDelays = new Map();
 
   const getOrCreateOrderBook = (symbol) => {
   let book = orderBooks.get(symbol);
@@ -201,49 +204,49 @@ const loadSnapshot = async (symbol) => {
 
 
 
-const resyncOrderBook = async (symbol) => {
-  const book = getOrCreateOrderBook(symbol);
+// const resyncOrderBook = async (symbol) => {
+//   const book = getOrCreateOrderBook(symbol);
 
-  if (book.snapshotLoading) {
-    return;
-  }
+//   if (book.snapshotLoading) {
+//     return;
+//   }
 
-  book.snapshotLoaded = false;
+//   book.snapshotLoaded = false;
 
-  try {
-    const result =
-      await loadSnapshot(symbol);
+//   try {
+//     const result =
+//       await loadSnapshot(symbol);
 
-    if (result) {
-      return;
-    }
+//     if (result) {
+//       return;
+//     }
 
-    setTimeout(() => {
-      resyncOrderBook(symbol)
-        .catch((error) => {
-          console.error(
-            `❌ Order book retry failed: ${symbol}`,
-            error.message
-          );
-        });
-    }, 100);
-  } catch (error) {
-    console.error(
-      `❌ Order book resync failed: ${symbol}`,
-      error.message
-    );
+//     setTimeout(() => {
+//       resyncOrderBook(symbol)
+//         .catch((error) => {
+//           console.error(
+//             `❌ Order book retry failed: ${symbol}`,
+//             error.message
+//           );
+//         });
+//     }, 100);
+//   } catch (error) {
+//     console.error(
+//       `❌ Order book resync failed: ${symbol}`,
+//       error.message
+//     );
 
-    setTimeout(() => {
-      resyncOrderBook(symbol)
-        .catch((retryError) => {
-          console.error(
-            `❌ Order book retry failed: ${symbol}`,
-            retryError.message
-          );
-        });
-    }, 500);
-  }
-};
+//     setTimeout(() => {
+//       resyncOrderBook(symbol)
+//         .catch((retryError) => {
+//           console.error(
+//             `❌ Order book retry failed: ${symbol}`,
+//             retryError.message
+//           );
+//         });
+//     }, 500);
+//   }
+// };
 
 
 
@@ -252,6 +255,81 @@ const resyncOrderBook = async (symbol) => {
   // ==================================================
 
  
+
+const scheduleResyncRetry = (symbol) => {
+  // Ek symbol ke liye sirf ek retry timer.
+  if (resyncRetryTimers.has(symbol)) {
+    return;
+  }
+
+  const delay = resyncRetryDelays.get(symbol) || 1000;
+
+  // Exponential backoff: 1s, 2s, 4s, 8s ... maximum 30s.
+  resyncRetryDelays.set(
+    symbol,
+    Math.min(delay * 2, 30000)
+  );
+
+  const timer = setTimeout(() => {
+    resyncRetryTimers.delete(symbol);
+
+    const requirement = depthRequirements.get(symbol);
+
+    // Agar kisi user ko ab depth ki requirement nahi hai,
+    // unnecessary REST request mat bhejo.
+    if (!requirement || requirement.count <= 0) {
+      return;
+    }
+
+    resyncOrderBook(symbol).catch((error) => {
+      console.error(
+        `❌ Order book retry failed: ${symbol}`,
+        error.message
+      );
+    });
+  }, delay);
+
+  resyncRetryTimers.set(symbol, timer);
+};
+
+const resyncOrderBook = (symbol) => {
+  // Same symbol ka resync already running hai.
+  if (resyncPromises.has(symbol)) {
+    return resyncPromises.get(symbol);
+  }
+
+  const book = getOrCreateOrderBook(symbol);
+
+  book.snapshotLoaded = false;
+
+  const promise = (async () => {
+    try {
+      const result = await loadSnapshot(symbol);
+
+      if (result) {
+        // Successful sync: retry delay reset.
+        resyncRetryDelays.delete(symbol);
+        return;
+      }
+
+      scheduleResyncRetry(symbol);
+    } catch (error) {
+      console.error(
+        `❌ Order book resync failed: ${symbol}`,
+        error.message
+      );
+
+      scheduleResyncRetry(symbol);
+    } finally {
+      resyncPromises.delete(symbol);
+    }
+  })();
+
+  resyncPromises.set(symbol, promise);
+
+  return promise;
+};
+
 
   const updateOrderBook = (data) => {
   if (!data?.s) {
@@ -275,6 +353,16 @@ if (!book.snapshotLoaded) {
   }
 
   buffer.push(data);
+
+    // Prevent unlimited buffer growth during snapshot failures.
+  const MAX_DEPTH_BUFFER_SIZE = 5000;
+
+  if (buffer.length > MAX_DEPTH_BUFFER_SIZE) {
+    buffer.splice(
+      0,
+      buffer.length - MAX_DEPTH_BUFFER_SIZE
+    );
+  }
 
   return;
 }
@@ -497,6 +585,18 @@ book.lastUpdateId = updateFinalId;
         depthRequirements.delete(
           normalizedSymbol
         );
+
+        // Cleanup pending resync retry timer.
+const retryTimer =
+  resyncRetryTimers.get(normalizedSymbol);
+
+if (retryTimer) {
+  clearTimeout(retryTimer);
+  resyncRetryTimers.delete(normalizedSymbol);
+}
+
+// Cleanup retry delay state.
+resyncRetryDelays.delete(normalizedSymbol);
 
         console.log(
           `📴 Depth released completely: ${normalizedSymbol}`

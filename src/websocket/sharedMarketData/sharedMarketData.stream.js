@@ -14,7 +14,7 @@ const createSharedMarketDataStream = ({
   setManuallyDisconnected,
   requireBookTicker,
   releaseBookTicker,
-  requireMarkPrice,
+  requireMarkPrice, 
   requireTicker,
 releaseTicker,
 releaseMarkPrice,

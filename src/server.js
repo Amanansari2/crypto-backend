@@ -45,10 +45,10 @@ verifyEmailConnection()
         console.error("SMTP connection failed:", error.message);
     });
 
-console.log("SMTP host:", process.env.SMTP_HOST);
-console.log("SMTP port:", process.env.SMTP_PORT);
-console.log("SMTP username:", process.env.SMTP_USER);
-console.log("SMTP password loaded:", Boolean(process.env.SMTP_PASS));
+// console.log("SMTP host:", process.env.SMTP_HOST);
+// console.log("SMTP port:", process.env.SMTP_PORT);
+// console.log("SMTP username:", process.env.SMTP_USER);
+// console.log("SMTP password loaded:", Boolean(process.env.SMTP_PASS));
 
 const {
   startLimitOrderExecution,

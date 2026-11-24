@@ -5,6 +5,10 @@ const {
   TradingTransaction,
 } = require("../../../../models/trading");
 
+const limitOrderExecution = require(
+  "./limit_order_execution.service"
+);
+
 const sequelize = require("../../../../config/db");
 
 // const round = (value, decimals = 8) =>
@@ -137,6 +141,17 @@ await TradingTransaction.create(
   { transaction }
 );
     await transaction.commit();
+    const remainingOpenOrders = await TradingOrder.count({
+  where: {
+    symbol: order.symbol,
+    orderType: "LIMIT",
+    status: "OPEN",
+  },
+});
+
+if (remainingOpenOrders === 0) {
+  limitOrderExecution.releaseLimitOrderSymbol(order.symbol);
+}
 
     return {
       success: true,

@@ -6,6 +6,7 @@ const {
     TradingTransaction,
   } = require("../../../models/trading");
   
+  
   const sequelize = require("../../../config/db");
   const marketStream = require("../../../websocket/binance_market_stream.service");
   const {sendToAccount} = require("../../../websocket/trading_client_ws.service");
@@ -134,12 +135,12 @@ const {
           );
         }
   
-console.log("🔎 CLOSE PRICE DEBUG:", {
-  symbol,
-  side,
-  marketData: marketStream.getMarketData(symbol),
-  isPriceFresh: marketStream.isPriceFresh(symbol),
-});
+// console.log("🔎 CLOSE PRICE DEBUG:", {
+//   symbol,
+//   side,
+//   marketData: marketStream.getMarketData(symbol),
+//   isPriceFresh: marketStream.isPriceFresh(symbol),
+// });
 
         executionPrice =
           side === "BUY"
@@ -548,8 +549,15 @@ const realizedPnl = calculateRealizedPnl({
       
         marketStream.releaseSymbol(
           symbol,
-          "position"
+          "position" 
         );
+
+        marketStream.releaseSharedData(symbol);
+        const { releaseTpSlSymbolIfUnused } = require(
+  "../risk/tp_sl_execution.service"
+);
+
+await releaseTpSlSymbolIfUnused(symbol);
 
 
         sendToAccount(accountId, {
