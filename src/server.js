@@ -78,7 +78,7 @@ const startServer = async () => {
 await startMarketOverviewJob(); 
 await startFearGreedJob();
       await startMarketHistoryCleanupJob();
-      await syncBinancePairs();
+      await syncBinancePairs({useFallback: true});
       await restoreTpSlSymbols();
       await startLimitOrderExecution();
 
