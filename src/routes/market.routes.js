@@ -18,7 +18,7 @@ router.get("/new", optionalAuth,cryptoController.getNewCoins);
 
 router.get(
     "/favorites",
-    optionalAuth,
+    authMiddleware,
     favoriteController.getFavorites
 );
 

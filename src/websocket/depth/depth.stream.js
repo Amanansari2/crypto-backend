@@ -65,6 +65,22 @@ const applyLevels = (bookSide, levels) => {
   }
 };
 
+const emitOrderBook = (symbol, book) => {
+  const bids = [...book.bids.entries()]
+    .sort((a, b) => b[0] - a[0])
+    .slice(0, 100);
+
+  const asks = [...book.asks.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .slice(0, 100);
+
+  marketEvents.emit("orderBook", {
+    symbol,
+    bids,
+    asks,
+    updateId: book.lastUpdateId,
+  });
+};
 
 
 
@@ -169,12 +185,13 @@ const loadSnapshot = async (symbol) => {
         updateFinalId;
     }
 
-    book.lastUpdateId =
-      lastUpdateId;
+    book.lastUpdateId = lastUpdateId;
 
     depthUpdateBuffers.delete(symbol);
 
     book.snapshotLoaded = true;
+
+    emitOrderBook(symbol, book);
 
     console.log(
       `✅ Order book synchronized: ${symbol} | ` +
@@ -414,7 +431,7 @@ if (
       );
     });
 
-  return;
+  return; 
 }
 
 applyLevels(book.bids, data.b);
@@ -422,20 +439,7 @@ applyLevels(book.asks, data.a);
 
 book.lastUpdateId = updateFinalId;
 
-  const bids = [...book.bids.entries()]
-    .sort((a, b) => b[0] - a[0])
-    .slice(0, 100);
-
-  const asks = [...book.asks.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .slice(0, 100);
-
-  marketEvents.emit("orderBook", {
-    symbol,
-    bids,
-    asks,
-    updateId: book.lastUpdateId,
-  });
+  emitOrderBook(symbol, book);
 };
 
   // ==================================================
