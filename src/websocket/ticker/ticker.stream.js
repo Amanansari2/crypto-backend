@@ -236,4 +236,4 @@ const createTickerStream = ({
 module.exports = {
   tickerRequirements,
   createTickerStream,
-};
+};2

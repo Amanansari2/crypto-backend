@@ -35,4 +35,7 @@ module.exports = {
   binanceFWsBaseUrl:
     process.env.BINANCE_FWS_BASE_URL ||
     "wss://fstream.binance.com",
-};
+
+  binanceApiKey: process.env.BINANCE_API_KEY,
+  binanceApiSecret: process.env.BINANCE_API_SECRET,
+};  

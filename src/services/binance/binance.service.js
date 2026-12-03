@@ -68,6 +68,14 @@ const fetchUSDTTradingPairs = async () => {
       error.response?.data || error.message
     );
 
+      console.error("========== BINANCE FETCH ERROR ==========");
+  console.error("Request URL:", error.config?.url);
+  console.error("Method:", error.config?.method?.toUpperCase());
+  console.error("Status:", error.response?.status);
+  console.error("Error:", error.response?.data || error.message);
+  console.error("Time:", new Date().toISOString());
+  console.error("==========================================");
+
     throw error;
   } 
 };

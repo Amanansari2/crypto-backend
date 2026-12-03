@@ -50,6 +50,15 @@ const syncBinancePairs = async ({ useFallback = false } = {}) => {
       error.response?.data || error.message
     );
 
+     console.error("========== BINANCE SYNC FAILED ==========");
+  console.error("Request URL:", error.config?.url);
+  console.error("Method:", error.config?.method?.toUpperCase());
+  console.error("Status:", error.response?.status);
+  console.error("Error:", error.response?.data || error.message);
+  console.error("Time:", new Date().toISOString());
+  console.error("==========================================");
+
+
     if (useFallback) {
       const existingPairs = await BinancePair.count();
 

@@ -8,6 +8,9 @@ const {
     getMarketData,
     getAllMarketData,
   } = require("../../controllers/binance/market_data_controller");
+  const {
+  getLeverageLimit,
+} = require("../../controllers/binance/leverage_limit_controller");
 
 router.get("/candles", getCandles);
 
@@ -20,11 +23,13 @@ router.post("/sync-coins", syncCoinController.syncCoins);
 router.get(
     "/market-data/:symbol",
     getMarketData
-  );
+  ); 
   
   router.get(
     "/market-data",
     getAllMarketData
   );
+
+  router.get("/leverage/:symbol", getLeverageLimit);
 
 module.exports = router;                 

@@ -37,6 +37,10 @@ const {
     verifyEmailConnection
 } = require("./services/email.service");
 
+const {
+  fetchAndSaveLeverageLimits,
+} = require("./services/binance/leverage_limit_service");
+
 verifyEmailConnection()
     .then(() => {
         console.log("Hostinger SMTP is ready");
@@ -92,6 +96,18 @@ await startFearGreedJob();
       );
 
       startBinanceJob();
+
+      // Initial Binance leverage limits sync
+fetchAndSaveLeverageLimits().catch((error) => {
+  logger.error("Initial leverage sync failed:", error.message);
+});
+
+// Refresh leverage limits every 24 hours
+setInterval(() => {
+  fetchAndSaveLeverageLimits().catch((error) => {
+    logger.error("Leverage refresh failed:", error.message);
+  });
+}, 14 *24 * 60 * 60 * 1000);
 
     } catch (error) {
 
