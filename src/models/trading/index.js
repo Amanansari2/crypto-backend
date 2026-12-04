@@ -48,6 +48,17 @@ TradingOrderFill.belongsTo(TradingOrder, {
   as: "order",
 });
 
+// Position → Fills
+TradingPosition.hasMany(TradingOrderFill, {
+  foreignKey: "positionId",
+  as: "fills",
+});
+
+TradingOrderFill.belongsTo(TradingPosition, {
+  foreignKey: "positionId",
+  as: "position",
+});
+
 // Account → Fills
 TradingAccount.hasMany(TradingOrderFill, {
   foreignKey: "accountId",

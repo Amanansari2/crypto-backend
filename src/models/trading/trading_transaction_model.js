@@ -18,16 +18,17 @@ const TradingTransaction = sequelize.define(
     },
 
     type: {
-      type: DataTypes.ENUM(
-        "DEPOSIT",
-        "WITHDRAWAL",
-        "MARGIN",
-        "MARGIN_RELEASE",
-        "REALIZED_PNL",
-        "FEE",
-        "FUNDING_FEE",
-        "LIQUIDATION"
-      ),
+     type: DataTypes.ENUM(
+  "INITIAL_BALANCE",
+  "REALIZED_PNL",
+  "TRADING_FEE",
+  "FUNDING_FEE",
+  "LIQUIDATION",
+  "MARGIN_DEPOSIT",
+  "MARGIN_RELEASE",
+  "MARGIN",
+  "FEE"
+),
       allowNull: false,
     },
 
@@ -49,7 +50,7 @@ const TradingTransaction = sequelize.define(
     },
 
     referenceType: {
-      type: DataTypes.STRING(30),
+      type: DataTypes.STRING(50),
       allowNull: true,
       field: "reference_type",
     },
@@ -72,10 +73,24 @@ const TradingTransaction = sequelize.define(
       defaultValue: DataTypes.NOW,
     },
   },
-  {
-    tableName: "trading_transactions",
-    timestamps: false,
-  }
+{
+  tableName: "trading_transactions",
+  timestamps: false,
+  indexes: [
+    {
+      name: "idx_transactions_account",
+      fields: ["accountId"],
+    },
+    {
+      name: "idx_transactions_type",
+      fields: ["type"],
+    },
+    {
+      name: "idx_transactions_reference",
+      fields: ["referenceType", "referenceId"],
+    },
+  ],
+}
 );
 
 module.exports = TradingTransaction;

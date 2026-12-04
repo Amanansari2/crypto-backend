@@ -1,3 +1,4 @@
+
 const { DataTypes } = require("sequelize");
 
 const sequelize = require("../../config/db");
@@ -10,13 +11,15 @@ const TradingPosition = sequelize.define(
       autoIncrement: true,
       primaryKey: true,
     },
+
+    // Independent UUID for each position.
     tradeId: {
-        type: DataTypes.UUID,
-        defaultValue: DataTypes.UUIDV4,
-        allowNull: false,
-        unique: true,
-        field: "trade_id",
-      },
+      type: DataTypes.UUID,
+      defaultValue: DataTypes.UUIDV4,
+      allowNull: false,
+      field: "trade_id",
+    },
+
     accountId: {
       type: DataTypes.STRING(50),
       allowNull: false,
@@ -52,7 +55,7 @@ const TradingPosition = sequelize.define(
     },
 
     leverage: {
-      type: DataTypes.DECIMAL(10, 2),
+      type: DataTypes.INTEGER,
       allowNull: false,
       defaultValue: 1,
     },
@@ -105,7 +108,8 @@ const TradingPosition = sequelize.define(
     status: {
       type: DataTypes.ENUM(
         "OPEN",
-        "CLOSED"
+        "CLOSED",
+        "LIQUIDATED"
       ),
       allowNull: false,
       defaultValue: "OPEN",
@@ -127,10 +131,35 @@ const TradingPosition = sequelize.define(
   },
   {
     tableName: "trading_positions",
+
     timestamps: true,
-    createdAt: "created_at",
-    updatedAt: "updated_at",
+    createdAt: "createdAt",
+    updatedAt: "updatedAt",
+
+    indexes: [
+      {
+        name: "uq_trading_positions_trade_id",
+        unique: true,
+        fields: ["tradeId"],
+      },
+      {
+        name: "idx_positions_account",
+        fields: ["accountId"],
+      },
+      {
+        name: "idx_positions_symbol",
+        fields: ["symbol"],
+      },
+      {
+        name: "idx_positions_status",
+        fields: ["status"],
+      },
+      {
+        name: "idx_positions_account_symbol_status_side",
+        fields: ["accountId", "symbol", "status", "side"],
+      },
+    ],
   }
-); 
+);
 
 module.exports = TradingPosition;

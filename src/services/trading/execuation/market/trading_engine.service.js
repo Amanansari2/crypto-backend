@@ -9,6 +9,15 @@ const {
   const {
     closeTrade,
   } = require("../../positions/trade_close.service");
+
+  const {
+  applyPositionFill,
+  reverseHedgePosition,
+} = require("../../positions/position_engine.service");
+
+const SymbolLeverageLimit = require(
+  "../../../../models/binance/symbol_leverage_limit_model"
+);
   
   const BinancePair = require("../../../../models/binance/binance_pair_model");
   const marketStream = require("../../../../websocket/binance_market_stream.service");
@@ -20,6 +29,7 @@ const {
   calculateNotional,
   calculateMargin,
   calculateFee,
+  calculateUnrealizedPnl,
 } = require("../../calculations/trading_calculation.service");
   
   // Default Futures taker fee.
@@ -27,16 +37,12 @@ const {
   const FEE_RATE = Number(
     process.env.TRADING_FEE_RATE || 0.0004
   );
+
+  if (!Number.isFinite(FEE_RATE) || FEE_RATE < 0) {
+  throw new Error("Invalid TRADING_FEE_RATE configuration");
+}
   
-  // --------------------------------------------------
-  // Helpers
-  // --------------------------------------------------
   
-  // const toNumber = (value) => Number(value);
-  
-  // const round = (value, decimals = 8) => {
-  //   return Number(Number(value).toFixed(decimals));
-  // };
   
   // --------------------------------------------------
   // Place Market Order
@@ -50,36 +56,75 @@ const {
     leverage = 1,
     marginMode = "ISOLATED",
     reduceOnly = false,
+    positionSide = null,
+    reversePosition = false,
     tradeId = null,
-    takeProfit = null,
-    stopLoss = null,
+    takeProfit = undefined,
+    stopLoss = undefined,
+      idempotencyKey,
+
   }) => {
 
-    if (reduceOnly) {
-        return closeTrade({
-          accountId,
-          symbol,
-          tradeId,
-          quantity,
-          side,
-          orderType: "MARKET",
-        });
-      }
 
     const transaction = await sequelize.transaction();
+    let positionSymbolAcquired = false;
   
     try {
       // ----------------------------------------------
       // Normalize input
       // ----------------------------------------------
   
-      accountId = String(accountId);
-      symbol = String(symbol).toUpperCase();
-      side = String(side).toUpperCase();
+    if (
+  accountId === undefined ||
+  accountId === null ||
+  String(accountId).trim() === ""
+) {
+  throw new Error("Account ID is required");
+}
+
+if (
+  symbol === undefined ||
+  symbol === null ||
+  String(symbol).trim() === ""
+) {
+  throw new Error("Symbol is required");
+}
+
+accountId = String(accountId).trim();
+symbol = String(symbol).trim().toUpperCase();
+side = String(side).trim().toUpperCase();
+marginMode = String(marginMode).trim().toUpperCase();
+
+if (
+  typeof idempotencyKey !== "string" ||
+  !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+    idempotencyKey.trim()
+  )
+) {
+  throw new Error("A valid UUID v4 idempotency key is required");
+}
+
+idempotencyKey = idempotencyKey.trim().toLowerCase();
   
       quantity = toNumber(quantity);
       leverage = toNumber(leverage);
-      reduceOnly = Boolean(reduceOnly);
+      if (typeof reduceOnly !== "boolean") {
+  throw new Error("reduceOnly must be a boolean");
+}
+
+
+if (typeof reversePosition !== "boolean") {
+  throw new Error("reversePosition must be a boolean");
+}
+
+if (reversePosition && reduceOnly) {
+  throw new Error("Reverse position cannot be reduceOnly");
+}
+
+
+positionSide = positionSide
+  ? String(positionSide).trim().toUpperCase()
+  : null;
   
       // ----------------------------------------------
       // Validate
@@ -102,14 +147,13 @@ const {
       }
   
       if (
-        !Number.isFinite(leverage) ||
-        leverage < 1 ||
-        leverage > 155
-      ) {
-        throw new Error(
-          "Leverage must be between 1 and 125"
-        );
-      }
+  !Number.isInteger(leverage) ||
+  leverage < 1
+) {
+  throw new Error(
+    "Leverage must be a positive integer"
+  );
+}
   
       if (
         !["ISOLATED", "CROSS"].includes(marginMode)
@@ -135,6 +179,39 @@ const {
           `${symbol} is not an active Futures pair`
         );
       }
+
+      // ----------------------------------------------
+// Validate symbol maximum leverage from database
+// ----------------------------------------------
+
+const leverageLimit = await SymbolLeverageLimit.findOne({
+  where: { symbol },
+  attributes: ["maxLeverage"],
+  transaction,
+});
+
+if (!leverageLimit) {
+  throw new Error(
+    `Leverage limit not found for ${symbol}`
+  );
+}
+
+const maxLeverage = Number(leverageLimit.maxLeverage);
+
+if (
+  !Number.isInteger(maxLeverage) ||
+  maxLeverage < 1
+) {
+  throw new Error(
+    `Invalid leverage configuration for ${symbol}`
+  );
+}
+
+if (leverage > maxLeverage) {
+  throw new Error(
+    `Maximum leverage for ${symbol} is ${maxLeverage}x`
+  );
+}
   
       // ----------------------------------------------
       // Get account
@@ -161,18 +238,149 @@ const {
           "Trading account must use USDT"
         );
       }
+
+      const positionMode = String(
+  account.positionMode || "ONE_WAY"
+).toUpperCase();
+
+if (!["ONE_WAY", "HEDGE"].includes(positionMode)) {
+  throw new Error(`Invalid position mode: ${positionMode}`);
+}
+
+if (positionMode === "HEDGE") {
+  if (!["LONG", "SHORT"].includes(positionSide)) {
+    throw new Error(
+      "Hedge Mode requires positionSide LONG or SHORT"
+    );
+  }
+} else {
+  positionSide = null;
+}
+
+// ----------------------------------------------
+// Normalize TP / SL
+// ----------------------------------------------
+
+const normalizeOptionalPrice = (value, fieldName) => {
+  if (value === undefined) return undefined;
+
+  if (value === null || (typeof value === "string" && value.trim() === "")) {
+    return null;
+  }
+
+  const parsed = toNumber(value);
+
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`Invalid ${fieldName} price`);
+  }
+
+  return parsed;
+};
+
+takeProfit = normalizeOptionalPrice(takeProfit, "take profit");
+stopLoss = normalizeOptionalPrice(stopLoss, "stop loss");
+
+// Generate a fingerprint for this order request.
+const requestPayload = {
+  accountId,
+  symbol,
+  side,
+  quantity,
+  leverage,
+  marginMode,
+  reduceOnly,
+  positionSide,
+  reversePosition,
+  takeProfit: takeProfit ?? null,
+  stopLoss: stopLoss ?? null,
+};
+
+const requestFingerprint = crypto
+  .createHash("sha256")
+  .update(JSON.stringify(requestPayload))
+  .digest("hex");
+
+
+  // ----------------------------------------------
+// Check existing idempotent order
+// ----------------------------------------------
+
+const existingOrder = await TradingOrder.findOne({
+  where: {
+    accountId,
+    idempotencyKey,
+  },
+  transaction,
+});
+
+if (existingOrder) {
+  let savedRecord;
+
+  try {
+    savedRecord = JSON.parse(existingOrder.idempotencyResponse);
+  } catch {
+    throw new Error(
+      "Previous order response is unavailable. Do not retry with a new key."
+    );
+  }
+
+  if (savedRecord.requestFingerprint !== requestFingerprint) {
+    throw new Error(
+      "Idempotency key already used with a different order request"
+    );
+  }
+
+  if (!savedRecord.response) {
+    throw new Error(
+      "Previous order response is unavailable. Do not retry with a new key."
+    );
+  }
+
+  await transaction.rollback();
+
+  return savedRecord.response;
+}
+
+// ----------------------------------------------
+// Validate HEDGE reverse position
+// ----------------------------------------------
+
+if (reversePosition) {
+  if (positionMode !== "HEDGE") {
+    throw new Error(
+      "Reverse position is only supported in HEDGE mode"
+    );
+  }
+
+  if (
+    (positionSide === "LONG" && side !== "SELL") ||
+    (positionSide === "SHORT" && side !== "BUY")
+  ) {
+    throw new Error(
+      "Invalid order side for reverse position"
+    );
+  }
+}
   
       // ----------------------------------------------
       // Get live market data
       // ----------------------------------------------
-      marketStream.requireSymbol(
-        symbol,
-        "position"
-      );
-      
-      await marketStream.waitForMarketData(
-        symbol
-      );
+      positionSymbolAcquired =
+  marketStream.requireSymbol(symbol, "position");
+
+if (!positionSymbolAcquired) {
+  throw new Error(
+    `Unable to acquire market data for ${symbol}`
+  );
+}
+
+try {
+  await marketStream.waitForMarketData(symbol);
+} catch (error) {
+   marketStream.releaseSymbol(symbol, "position");
+  positionSymbolAcquired = false;
+  throw error;
+}
 
       const marketData =
         marketStream.getMarketData(symbol);
@@ -229,132 +437,83 @@ const {
         );
       }
 
-      // ----------------------------------------------
-// Validate TP / SL
+
+
+  
+  // ----------------------------------------------
+// Validate HEDGE reverse target quantity
 // ----------------------------------------------
 
-if (takeProfit !== null && takeProfit !== undefined) {
-    takeProfit = toNumber(takeProfit);
-  
-    if (!Number.isFinite(takeProfit) || takeProfit <= 0) {
-      throw new Error("Invalid take profit price");
-    }
+if (reversePosition) {
+  const reverseTargets = await TradingPosition.findAll({
+    where: {
+      accountId,
+      symbol,
+      side: positionSide,
+      status: "OPEN",
+    },
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+
+  if (reverseTargets.length !== 1) {
+    throw new Error(
+      reverseTargets.length === 0
+        ? `No OPEN ${positionSide} position found to reverse`
+        : `Duplicate OPEN ${positionSide} positions found`
+    );
   }
-  
-  if (stopLoss !== null && stopLoss !== undefined) {
-    stopLoss = toNumber(stopLoss);
-  
-    if (!Number.isFinite(stopLoss) || stopLoss <= 0) {
-      throw new Error("Invalid stop loss price");
-    }
+
+  const existingQuantity = toNumber(
+    reverseTargets[0].quantity
+  );
+
+  if (
+    !Number.isFinite(existingQuantity) ||
+    existingQuantity <= 0
+  ) {
+    throw new Error("Invalid existing position quantity");
   }
-  
-  // LONG / BUY
-  if (side === "BUY") {
-    if (stopLoss !== null && stopLoss >= executionPrice) {
-      throw new Error(
-        `Stop loss must be below entry price for LONG. Entry: ${executionPrice}, SL: ${stopLoss}`
-      );
-    }
-  
-    if (takeProfit !== null && takeProfit <= executionPrice) {
-      throw new Error(
-        `Take profit must be above entry price for LONG. Entry: ${executionPrice}, TP: ${takeProfit}`
-      );
-    }
+
+  if (Math.abs(quantity - existingQuantity) > 0.00000001) {
+    throw new Error(
+      `Reverse quantity must equal the full open position quantity: ${existingQuantity}`
+    );
   }
-  
-  // SHORT / SELL
-  if (side === "SELL") {
-    if (stopLoss !== null && stopLoss <= executionPrice) {
-      throw new Error(
-        `Stop loss must be above entry price for SHORT. Entry: ${executionPrice}, SL: ${stopLoss}`
-      );
-    }
-  
-    if (takeProfit !== null && takeProfit >= executionPrice) {
-      throw new Error(
-        `Take profit must be below entry price for SHORT. Entry: ${executionPrice}, TP: ${takeProfit}`
-      );
-    }
-  }
-  
-      // ----------------------------------------------
-      // Determine position side
-      //
-      // Normal:
-      // BUY  -> LONG
-      // SELL -> SHORT
-      //
-      // Reduce:
-      // SELL -> LONG
-      // BUY  -> SHORT
-      // ----------------------------------------------
-  
-      const positionSide = reduceOnly
-        ? side === "SELL"
-          ? "LONG"
-          : "SHORT"
-        : side === "BUY"
-          ? "LONG"
-          : "SHORT";
-  
+
+const existingLeverage = toNumber(
+  reverseTargets[0].leverage
+);
+
+const existingMarginMode = String(
+  reverseTargets[0].marginMode || "ISOLATED"
+).toUpperCase();
+
+if (leverage !== existingLeverage) {
+  throw new Error(
+    `Reverse leverage must match existing position leverage: ${existingLeverage}x`
+  );
+}
+
+if (marginMode !== existingMarginMode) {
+  throw new Error(
+    `Reverse margin mode must match existing position margin mode: ${existingMarginMode}`
+  );
+}
+
+}   
       
   
   
   
-      // ==================================================
-      // OPEN / INCREASE
-      // ==================================================
   
-      // const notional =
-      //   quantity * executionPrice;
-  
-      // const margin =
-      //   notional / leverage;
-  
-      // const fee =
-      //   notional * FEE_RATE;
-  
-
 const notional = calculateNotional(quantity, executionPrice);
 const margin = calculateMargin(notional, leverage);
 const fee = calculateFee(notional, FEE_RATE);
 
 
-const requiredMargin = margin;
 
-const availableBalance =
-  toNumber(account.availableBalance);
-
-if (availableBalance < requiredMargin) {
-  throw new Error(
-    `Insufficient available balance. Required: ${round(
-      requiredMargin
-    )} USDT, Available: ${round(
-      availableBalance
-    )} USDT`
-  );
-}
-
-      // const totalRequired =
-      //   margin + fee;
-  
-      // const availableBalance =
-      //   toNumber(account.availableBalance);
-  
-      // if (
-      //   availableBalance < totalRequired
-      // ) {
-      //   throw new Error(
-      //     `Insufficient available balance. Required: ${round(
-      //       totalRequired
-      //     )} USDT, Available: ${round(
-      //       availableBalance
-      //     )} USDT`
-      //   );
-      // }
-  
+    
       // ----------------------------------------------
       // Create order
       // ----------------------------------------------
@@ -364,6 +523,7 @@ if (availableBalance < requiredMargin) {
           {
             tradeId: newTradeId,
             accountId,
+            idempotencyKey,
             symbol,
             side,
             positionSide,
@@ -373,7 +533,7 @@ if (availableBalance < requiredMargin) {
             triggerPrice: null,
             leverage,
             marginMode,
-            reduceOnly: false,
+            reduceOnly,
             takeProfit,
             stopLoss,
             status: "FILLED",
@@ -393,130 +553,293 @@ if (availableBalance < requiredMargin) {
       // ----------------------------------------------
   
     
-    const position =
-  await TradingPosition.create(
-    {
-        tradeId: newTradeId,
+  const positionResult = reversePosition
+  ? await reverseHedgePosition({
       accountId,
       symbol,
-      side: positionSide,
+      positionSide,
+      price: executionPrice,
+      markPrice,
+      takeProfit,
+      stopLoss,
+      transaction,
+    })
+  : await applyPositionFill({
+      accountId,
+      symbol,
+      orderSide: side,
       quantity,
-      entryPrice: executionPrice,
+      price: executionPrice,
       markPrice,
       leverage,
       marginMode,
-      margin: round(margin),
-      unrealizedPnl: 0,
-      realizedPnl: 0,
-      liquidationPrice: null,
+      positionSide,
+      reduceOnly,
       takeProfit,
       stopLoss,
-      status: "OPEN",
+      transaction,
+    });
+
+const position = positionResult?.position;
+
+if (
+  !positionResult ||
+  ![
+    "OPENED",
+    "INCREASED",
+    "REDUCED",
+    "CLOSED",
+    "REVERSED",
+    "HEDGE_REVERSED",
+  ].includes(positionResult.action) ||
+  !position ||
+  !position.id
+) {
+  throw new Error("Invalid position engine result");
+}
+
+// ----------------------------------------------
+// Validate position fill segments
+// ----------------------------------------------
+
+if (
+  !Array.isArray(positionResult.fillSegments) ||
+  positionResult.fillSegments.length === 0
+) {
+  throw new Error("Invalid position fill segments");
+}
+
+let totalFillQuantity = 0;
+
+for (const segment of positionResult.fillSegments) {
+  const fillQuantity = toNumber(segment.quantity);
+  const fillRealizedPnl = toNumber(segment.realizedPnl);
+
+  if (
+  !Number.isFinite(fillQuantity) ||
+  fillQuantity <= 0 ||
+  !Number.isFinite(fillRealizedPnl) ||
+  !segment.positionId ||
+  !["OPEN", "CLOSE"].includes(segment.action)
+) {
+  throw new Error("Invalid position fill segment data");
+}
+
+  totalFillQuantity += fillQuantity;
+}
+
+if (
+  !Number.isFinite(totalFillQuantity) ||
+  totalFillQuantity <= 0
+) {
+  throw new Error("Invalid total fill quantity");
+}
+
+if (reversePosition) {
+  const closeSegments = positionResult.fillSegments.filter(
+    (segment) => segment.action === "CLOSE"
+  );
+
+  const openSegments = positionResult.fillSegments.filter(
+    (segment) => segment.action === "OPEN"
+  );
+
+  if (
+    positionResult.fillSegments.length !== 2 ||
+    closeSegments.length !== 1 ||
+    openSegments.length !== 1
+  ) {
+    throw new Error("Invalid reverse position fill structure");
+  }
+
+  const closeQuantity = toNumber(closeSegments[0].quantity);
+  const openQuantity = toNumber(openSegments[0].quantity);
+
+  if (
+    Math.abs(closeQuantity - quantity) > 0.00000001 ||
+    Math.abs(openQuantity - quantity) > 0.00000001
+  ) {
+    throw new Error("Reverse fill quantities do not match order quantity");
+  }
+} else if (
+  Math.abs(totalFillQuantity - quantity) > 0.00000001
+) {
+  throw new Error("Fill quantity does not match order quantity");
+}
+
+
+
+// ----------------------------------------------
+// Validate position margin requirement
+// ----------------------------------------------
+
+const netMarginChange = round(
+  toNumber(positionResult.netMarginChange)
+);
+
+if (!Number.isFinite(netMarginChange)) {
+  throw new Error("Invalid position margin change");
+}
+
+const availableBalance = toNumber(account.availableBalance);
+
+if (
+  !Number.isFinite(availableBalance) ||
+  availableBalance < 0
+) {
+  throw new Error("Invalid available balance");
+}
+
+if (
+  netMarginChange > 0 &&
+  availableBalance < netMarginChange
+) {
+  throw new Error(
+    `Insufficient available balance. Required: ${netMarginChange} USDT, Available: ${round(availableBalance)} USDT`
+  );
+}
+
+
+   // ----------------------------------------------
+      // Create fill
+      // ----------------------------------------------
+  
+    const fills = [];
+let allocatedFee = 0;
+
+for (let i = 0; i < positionResult.fillSegments.length; i++) {
+  const segment = positionResult.fillSegments[i];
+
+const segmentFee =
+  i === positionResult.fillSegments.length - 1
+    ? round(fee - allocatedFee)
+    : round(
+        fee * (toNumber(segment.quantity) / totalFillQuantity)
+      );
+
+  allocatedFee = round(allocatedFee + segmentFee);
+
+  const fill = await TradingOrderFill.create(
+    {
+      orderId: order.id,
+      accountId,
+      positionId: segment.positionId,
+      symbol,
+      side,
+      quantity: segment.quantity,
+      price: executionPrice,
+      fee: segmentFee,
+      realizedPnl: segment.realizedPnl,
     },
     {
       transaction,
     }
   );
 
-   // ----------------------------------------------
-      // Create fill
-      // ----------------------------------------------
+  fills.push(fill);
+}
   
-      const fill =
-        await TradingOrderFill.create(
-          {
-            orderId: order.id,
-            accountId,
-            positionId: position.id,
-            symbol,
-            side,
-            quantity,
-            price: executionPrice,
-            fee,
-            realizedPnl: 0,
-          },
-          {
-            transaction,
-          }
-        );
-  
-      // ----------------------------------------------
-      // Account update
-      // ----------------------------------------------
-  
-      const oldBalance =
-        toNumber(account.balance);
-  
-      const oldAvailableBalance =
-        toNumber(account.availableBalance);
-  
-      const oldUsedMargin =
-        toNumber(account.usedMargin);
-  
-      // const newBalance =
-      //   oldBalance - fee;
-  
-      // const newAvailableBalance =
-      //   oldAvailableBalance -
-      //   totalRequired;
-  
-      const newBalance =
-  oldBalance;
+     // ----------------------------------------------
+// Account update
+// ----------------------------------------------
 
-const newAvailableBalance =
-  oldAvailableBalance - margin;
-  
-      const newUsedMargin =
-        oldUsedMargin + margin;
-  
-      const newTotalFees =
-        toNumber(account.totalFees) +
-        fee;
+const oldBalance = toNumber(account.balance);
+const oldAvailableBalance = toNumber(account.availableBalance);
+const oldUsedMargin = toNumber(account.usedMargin);
 
-        const newRealizedPnl =
-  toNumber(account.realizedPnl);
+if (
+  !Number.isFinite(oldBalance) ||
+  oldBalance < 0 ||
+  !Number.isFinite(oldAvailableBalance) ||
+  oldAvailableBalance < 0 ||
+  !Number.isFinite(oldUsedMargin) ||
+  oldUsedMargin < 0 ||
+  !Number.isFinite(toNumber(account.totalFees)) ||
+  toNumber(account.totalFees) < 0 ||
+  !Number.isFinite(toNumber(account.realizedPnl))
+) {
+  throw new Error("Invalid trading account financial data");
+}
 
+// Calculate realized PnL from all fill segments
+const realizedPnlFromFills = positionResult.fillSegments.reduce(
+  (total, segment) => total + toNumber(segment.realizedPnl),
+  0
+);
+
+// Fees are accumulated only; not deducted from balance
+const newBalance = round(
+  oldBalance + realizedPnlFromFills
+);
+
+const newAvailableBalance = round(
+  oldAvailableBalance - netMarginChange + realizedPnlFromFills
+);
+
+const newUsedMargin = round(
+  oldUsedMargin + netMarginChange
+);
+
+const newTotalFees = round(
+  toNumber(account.totalFees) + fee
+);
+
+const newRealizedPnl = round(
+  toNumber(account.realizedPnl) + realizedPnlFromFills
+);
+
+if (
+  !Number.isFinite(newBalance) ||
+  !Number.isFinite(newAvailableBalance) ||
+  !Number.isFinite(newUsedMargin) ||
+  !Number.isFinite(newTotalFees) ||
+  !Number.isFinite(newRealizedPnl) ||
+  newBalance < 0 ||
+  newAvailableBalance < 0 ||
+  newUsedMargin < 0 ||
+  newTotalFees < 0
+) {
+  throw new Error("Invalid account financial calculation");
+}
+
+await account.update(
+  {
+    balance: round(newBalance),
+    availableBalance: newAvailableBalance,
+    usedMargin: newUsedMargin,
+    realizedPnl: newRealizedPnl,
+    totalFees: newTotalFees,
+  },
+  {
+    transaction,
+  }
+);
   
-      await account.update(
-        {
-          balance:
-            round(newBalance),
-  
-          availableBalance:
-            round(newAvailableBalance),
-  
-          usedMargin:
-            round(newUsedMargin),
-            realizedPnl: round(newRealizedPnl),
-  
-          totalFees:
-            round(newTotalFees),
-        },
-        {
-          transaction,
-        }
-      );
-  
-      // ----------------------------------------------
-      // Margin transaction
-      // ----------------------------------------------
-  
-      await TradingTransaction.create(
-        {
-          accountId,
-          type: "MARGIN",
-          amount: -round(margin),
-          balanceBefore: round(oldBalance),
-          balanceAfter: round(oldBalance),
-          referenceType: "ORDER",
-          referenceId: order.id,
-          description: `Margin reserved for ${side} ${quantity} ${symbol}`,
-        },
-        {
-          transaction,
-        }
-      );
-  
+// ----------------------------------------------
+// Margin transaction
+// ----------------------------------------------
+
+if (netMarginChange !== 0) {
+  await TradingTransaction.create(
+    {
+      accountId,
+      type: "MARGIN",
+      amount: round(-netMarginChange),
+      balanceBefore: round(oldBalance),
+      balanceAfter: round(oldBalance),
+      referenceType: "ORDER",
+      referenceId: order.id,
+      description:
+        netMarginChange > 0
+          ? `Margin reserved for ${side} ${quantity} ${symbol}`
+          : `Margin released for ${side} ${quantity} ${symbol}`,
+    },
+    {
+      transaction,
+    }
+  );
+}
+      
       // ----------------------------------------------
       // Fee transaction
       // ----------------------------------------------
@@ -530,7 +853,7 @@ const newAvailableBalance =
           balanceBefore:
             round(oldBalance),
           balanceAfter:
-            round(newBalance),
+            round(oldBalance),
           referenceType: "ORDER",
           referenceId: order.id,
           description:
@@ -540,30 +863,36 @@ const newAvailableBalance =
           transaction,
         }
       );
-  
-      // ----------------------------------------------
-      // Commit
-      // ----------------------------------------------
-  
-      await transaction.commit();
-      marketStream.requireSharedData(symbol);
 
-      console.log(
-        `📈 POSITION OPEN | ${symbol} | tradeId=${newTradeId}`
-      );
-    //      marketStream.requireSymbol(
-    //     symbol,
-    //     "position"
-    //   );
- 
-      console.log(
-        `🔎 POSITION SUBSCRIPTION CHECK | ${symbol} | position requirement should remain active`
-      );
-      
-   
-      
-  
-      return {
+      if (realizedPnlFromFills !== 0) {
+  await TradingTransaction.create(
+    {
+      accountId,
+      type: "REALIZED_PNL",
+      amount: round(realizedPnlFromFills),
+      balanceBefore: round(oldBalance),
+      balanceAfter: round(newBalance),
+      referenceType: "ORDER",
+      referenceId: order.id,
+      description: `Realized PnL for ${symbol}`,
+    },
+    {
+      transaction,
+    }
+  );
+}
+
+const responseUnrealizedPnl =
+  position.status === "OPEN"
+    ? calculateUnrealizedPnl({
+        side: position.side,
+        entryPrice: toNumber(position.entryPrice),
+        markPrice,
+        quantity: toNumber(position.quantity),
+      })
+    : 0;
+
+ const response = {
         success: true,
   
         order: {
@@ -587,19 +916,21 @@ const newAvailableBalance =
           status: "FILLED",
         },
   
-        fill: {
-          id: fill.id,
-          quantity,
-          price: executionPrice,
-          fee:
-            round(fee),
-        },
+       fills: fills.map((fill) => ({
+  id: fill.id,
+  quantity: round(toNumber(fill.quantity)),
+  price: round(toNumber(fill.price)),
+  fee: round(toNumber(fill.fee)),
+  realizedPnl: round(toNumber(fill.realizedPnl)),
+})),
   
         position: {
           id: position.id,
           tradeId: position.tradeId,
           symbol,
           side: position.side,
+            takeProfit: position.takeProfit,
+  stopLoss: position.stopLoss,
           quantity:
             round(
               toNumber( position.quantity )
@@ -614,7 +945,7 @@ const newAvailableBalance =
             round(
               toNumber(position.margin)
             ),
-          unrealizedPnl: 0,
+          unrealizedPnl: round(responseUnrealizedPnl),
           realizedPnl:
             round(
               toNumber(position.realizedPnl)
@@ -631,8 +962,53 @@ const newAvailableBalance =
           totalFees: round(newTotalFees),
         },
       };
+
+
+      const idempotencyRecord = {
+  requestFingerprint,
+  response,
+};
+
+await order.update(
+  {
+    idempotencyResponse: JSON.stringify(idempotencyRecord),
+  },
+  {
+    transaction,
+  }
+);
+  
+      // ----------------------------------------------
+      // Commit
+      // ----------------------------------------------
+  
+      await transaction.commit();
+     try {
+  marketStream.requireSharedData(symbol);
+} catch (error) {
+  console.error(
+    `⚠️ Shared market data subscription failed for ${symbol}:`,
+    error.message
+  );
+}
+      console.log(
+        `📈 POSITION OPEN | ${symbol} | tradeId=${newTradeId}`
+      );
+   
+ 
+      console.log(
+        `🔎 POSITION SUBSCRIPTION CHECK | ${symbol} | position requirement should remain active`
+      );
+  return response;
+     
     } catch (error) {
-      await transaction.rollback();
+        if (!transaction.finished) {
+    await transaction.rollback();
+        if (positionSymbolAcquired) {
+      marketStream.releaseSymbol(symbol, "position");
+      positionSymbolAcquired = false;
+    }
+  }
       throw error;
     }
   };

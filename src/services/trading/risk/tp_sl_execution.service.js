@@ -9,6 +9,7 @@ const {
   toNumber,
 } = require("../calculations/trading_calculation.service");
 const restoredTpSlSymbols = new Set();
+const processingPositions = new Set();
   
   // const toNumber = (value) => Number(value);
   
@@ -21,14 +22,38 @@ const restoredTpSlSymbols = new Set();
     if (!Number.isFinite(price) || price <= 0) {
       return;
     }
+
+ 
   
-    const takeProfit = position.takeProfit
-      ? toNumber(position.takeProfit)
-      : null;
-  
-    const stopLoss = position.stopLoss
-      ? toNumber(position.stopLoss)
-      : null;
+   if (!["LONG", "SHORT"].includes(position.side)) {
+  return;
+}
+
+const takeProfit =
+  position.takeProfit === null ||
+  position.takeProfit === undefined ||
+  position.takeProfit === ""
+    ? null
+    : toNumber(position.takeProfit);
+
+const stopLoss =
+  position.stopLoss === null ||
+  position.stopLoss === undefined ||
+  position.stopLoss === ""
+    ? null
+    : toNumber(position.stopLoss);
+
+if (
+  (takeProfit !== null &&
+    (!Number.isFinite(takeProfit) || takeProfit <= 0)) ||
+  (stopLoss !== null &&
+    (!Number.isFinite(stopLoss) || stopLoss <= 0))
+) {
+  console.error(
+    `Invalid TP/SL values | tradeId=${position.tradeId}`
+  );
+  return;
+}
   
     let triggerType = null;
   
@@ -84,9 +109,17 @@ const restoredTpSlSymbols = new Set();
     const quantity =
       toNumber(position.quantity);
   
-    if (quantity <= 0) {
-      return;
-    }
+    if (!Number.isFinite(quantity) || quantity <= 0) {
+  return;
+}
+
+const positionKey = String(position.id);
+
+if (processingPositions.has(positionKey)) {
+  return;
+}
+
+processingPositions.add(positionKey);
   
     console.log(
       `🎯 ${triggerType} triggered | ` +
@@ -126,6 +159,8 @@ const restoredTpSlSymbols = new Set();
         `tradeId=${position.tradeId} |`,
         error.message
       );
+    }finally {
+      processingPositions.delete(positionKey);
     }
   };
   

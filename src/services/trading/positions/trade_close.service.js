@@ -15,6 +15,10 @@ const {
   const FEE_RATE = Number(
     process.env.TRADING_FEE_RATE || 0.0004
   );
+
+  if (!Number.isFinite(FEE_RATE) || FEE_RATE < 0) {
+  throw new Error("Invalid TRADING_FEE_RATE configuration");
+}
   
   // const toNumber = (value) => Number(value);
   
@@ -28,6 +32,7 @@ const {
   calculateNotional,
   calculateFee,
   calculateRealizedPnl,
+  calculateUnrealizedPnl,
   calculateReleasedMargin,
 } = require("../calculations/trading_calculation.service");
   
@@ -52,10 +57,35 @@ const {
     const transaction = await sequelize.transaction();
   
     try {
-      accountId = String(accountId);
-      symbol = String(symbol).toUpperCase();
-      tradeId = String(tradeId);
-      quantity = toNumber(quantity);
+   if (
+  accountId === undefined ||
+  accountId === null ||
+  String(accountId).trim() === ""
+) {
+  throw new Error("Account ID is required");
+}
+
+if (
+  symbol === undefined ||
+  symbol === null ||
+  String(symbol).trim() === ""
+) {
+  throw new Error("Symbol is required");
+}
+
+if (
+  tradeId === undefined ||
+  tradeId === null ||
+  String(tradeId).trim() === ""
+) {
+  throw new Error("tradeId is required");
+}
+
+accountId = String(accountId).trim();
+symbol = String(symbol).trim().toUpperCase();
+tradeId = String(tradeId).trim();
+side = String(side || "").trim().toUpperCase();
+quantity = toNumber(quantity);
   
       if (!accountId) {
         throw new Error("Account ID is required");
@@ -68,6 +98,10 @@ const {
       if (!tradeId) {
         throw new Error("tradeId is required");
       }
+
+      if (!["BUY", "SELL"].includes(side)) {
+  throw new Error("Close side must be BUY or SELL");
+}
   
       if (!Number.isFinite(quantity) || quantity <= 0) {
         throw new Error("Close quantity must be greater than 0");
@@ -112,6 +146,19 @@ const {
       }
   
       const positionSide = position.side;
+
+      if (!["LONG", "SHORT"].includes(positionSide)) {
+  throw new Error("Invalid position side");
+}
+
+const expectedCloseSide =
+  positionSide === "LONG" ? "SELL" : "BUY";
+
+if (side !== expectedCloseSide) {
+  throw new Error(
+    `${positionSide} position must be closed with ${expectedCloseSide}`
+  );
+}
   
       // --------------------------------------------------
       // Execution price
@@ -187,6 +234,17 @@ const {
   
       const oldMargin =
         toNumber(position.margin);
+
+        if (
+  !Number.isFinite(oldQuantity) ||
+  oldQuantity <= 0 ||
+  !Number.isFinite(oldEntryPrice) ||
+  oldEntryPrice <= 0 ||
+  !Number.isFinite(oldMargin) ||
+  oldMargin < 0
+) {
+  throw new Error("Invalid existing position financial data");
+}
   
       if (quantity > oldQuantity) {
         throw new Error(
@@ -258,11 +316,24 @@ const realizedPnl = calculateRealizedPnl({
   closeQuantity: quantity,
   oldQuantity,
 });
-      const remainingQuantity =
-        oldQuantity - quantity;
-  
-      const remainingMargin =
-        oldMargin - releasedMargin;
+     const remainingQuantity = round(
+  oldQuantity - quantity
+);
+
+const remainingMargin = Math.max(
+  0,
+  round(oldMargin - releasedMargin)
+);
+
+const remainingUnrealizedPnl =
+  remainingQuantity > 0
+    ? calculateUnrealizedPnl({
+        side: positionSide,
+        entryPrice: oldEntryPrice,
+        markPrice,
+        quantity: remainingQuantity,
+      })
+    : 0;
   
       // --------------------------------------------------
       // Create closing order
@@ -324,6 +395,10 @@ const realizedPnl = calculateRealizedPnl({
   
       const previousRealizedPnl =
         toNumber(position.realizedPnl);
+
+        if (!Number.isFinite(previousRealizedPnl)) {
+  throw new Error("Invalid existing position realized PnL");
+}
   
       const totalRealizedPnl =
         previousRealizedPnl +
@@ -338,7 +413,7 @@ const realizedPnl = calculateRealizedPnl({
               quantity: 0,
               markPrice,
               margin: 0,
-              unrealizedPnl: 0,
+              unrealizedPnl: remainingUnrealizedPnl,
               realizedPnl:
                 round(totalRealizedPnl),
               status: "CLOSED",
@@ -356,7 +431,7 @@ const realizedPnl = calculateRealizedPnl({
               markPrice,
               margin:
                 round(remainingMargin),
-              unrealizedPnl: 0,
+              unrealizedPnl: remainingUnrealizedPnl,
               realizedPnl:
                 round(totalRealizedPnl),
             },
@@ -379,10 +454,19 @@ const realizedPnl = calculateRealizedPnl({
       const oldUsedMargin =
         toNumber(account.usedMargin);
   
-      // const newBalance =
-      //   oldBalance +
-      //   realizedPnl -
-      //   fee;
+   if (
+  !Number.isFinite(oldBalance) ||
+  oldBalance < 0 ||
+  !Number.isFinite(oldAvailableBalance) ||
+  oldAvailableBalance < 0 ||
+  !Number.isFinite(oldUsedMargin) ||
+  oldUsedMargin < 0 ||
+  !Number.isFinite(toNumber(account.totalFees)) ||
+  toNumber(account.totalFees) < 0 ||
+  !Number.isFinite(toNumber(account.realizedPnl))
+) {
+  throw new Error("Invalid trading account financial data");
+}
   
       const newBalance =
   oldBalance + realizedPnl;
@@ -405,13 +489,25 @@ const realizedPnl = calculateRealizedPnl({
             releasedMargin
         );
   
-      const newTotalFees =
-        toNumber(account.totalFees) +
-        fee;
+   const newTotalFees =
+  toNumber(account.totalFees) + fee;
 
-        const newRealizedPnl =
-  toNumber(account.realizedPnl) +
-  realizedPnl;
+const newRealizedPnl =
+  toNumber(account.realizedPnl) + realizedPnl;
+
+if (
+  !Number.isFinite(newBalance) ||
+  !Number.isFinite(newAvailableBalance) ||
+  !Number.isFinite(newUsedMargin) ||
+  !Number.isFinite(newTotalFees) ||
+  !Number.isFinite(newRealizedPnl) ||
+  newBalance < 0 ||
+  newAvailableBalance < 0 ||
+  newUsedMargin < 0 ||
+  newTotalFees < 0
+) {
+  throw new Error("Invalid account financial calculation");
+}
   
       await account.update(
         {
@@ -636,7 +732,9 @@ await releaseTpSlSymbolIfUnused(symbol);
                 updatedPosition.margin
               )
             ),
-          unrealizedPnl: 0,
+          unrealizedPnl:  remainingQuantity > 0
+    ? remainingUnrealizedPnl
+    : 0,
           realizedPnl:
             round(
               toNumber(
@@ -666,10 +764,13 @@ await releaseTpSlSymbolIfUnused(symbol);
             round(newTotalFees),
         },
       };
-    } catch (error) {
-      await transaction.rollback();
-      throw error;
-    }
+  } catch (error) {
+  if (!transaction.finished) {
+    await transaction.rollback();
+  }
+
+  throw error;
+}
   };
   
   module.exports = {

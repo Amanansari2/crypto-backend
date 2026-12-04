@@ -24,6 +24,13 @@ const TradingAccount = sequelize.define(
       defaultValue: "USDT",
     },
 
+    positionMode: {
+  type: DataTypes.ENUM("ONE_WAY", "HEDGE"),
+  allowNull: false,
+  defaultValue: "ONE_WAY",
+  field: "position_mode",
+},
+
     balance: {
       type: DataTypes.DECIMAL(30, 8),
       allowNull: false,
@@ -85,8 +92,8 @@ const TradingAccount = sequelize.define(
   {
     tableName: "trading_accounts",
     timestamps: true,
-    createdAt: "created_at",
-    updatedAt: "updated_at",
+   createdAt: "createdAt",
+updatedAt: "updatedAt",
   }
 );
 

@@ -1,3 +1,4 @@
+
 const { DataTypes } = require("sequelize");
 
 const sequelize = require("../../config/db");
@@ -11,11 +12,26 @@ const TradingOrder = sequelize.define(
       primaryKey: true,
     },
 
+    // Every order has its own independent UUID.
     tradeId: {
-        type: DataTypes.UUID,
-        allowNull: false,
-        field: "trade_id",
-      },
+      type: DataTypes.UUID,
+      allowNull: false,
+      defaultValue: DataTypes.UUIDV4,
+      field: "trade_id",
+    },
+
+        // Prevent duplicate order submissions for the same account.
+    idempotencyKey: {
+      type: DataTypes.STRING(36),
+      allowNull: true,
+      field: "idempotency_key",
+    },
+
+    idempotencyResponse: {
+  type: DataTypes.TEXT("long"),
+  allowNull: true,
+  field: "idempotency_response",
+},
 
     accountId: {
       type: DataTypes.STRING(50),
@@ -35,7 +51,7 @@ const TradingOrder = sequelize.define(
 
     positionSide: {
       type: DataTypes.ENUM("LONG", "SHORT"),
-      allowNull: false,
+      allowNull: true,
       field: "position_side",
     },
 
@@ -43,6 +59,9 @@ const TradingOrder = sequelize.define(
       type: DataTypes.ENUM(
         "MARKET",
         "LIMIT",
+        "BBO",
+        "TRIGGER",
+        "SCALED",
         "STOP",
         "STOP_MARKET",
         "TAKE_PROFIT",
@@ -69,7 +88,7 @@ const TradingOrder = sequelize.define(
     },
 
     leverage: {
-      type: DataTypes.DECIMAL(10, 2),
+      type: DataTypes.INTEGER,
       allowNull: false,
       defaultValue: 1,
     },
@@ -107,11 +126,12 @@ const TradingOrder = sequelize.define(
         "PARTIALLY_FILLED",
         "FILLED",
         "CANCELLED",
+        "TRIGGERED",
         "REJECTED",
         "EXPIRED"
       ),
       allowNull: false,
-      defaultValue: "NEW",
+      defaultValue: "OPEN",
     },
 
     filledQuantity: {
@@ -155,9 +175,47 @@ const TradingOrder = sequelize.define(
   },
   {
     tableName: "trading_orders",
+
     timestamps: true,
-    createdAt: "created_at",
-    updatedAt: "updated_at",
+    createdAt: "createdAt",
+    updatedAt: "updatedAt",
+
+    indexes: [
+      {
+        name: "uq_orders_trade_id",
+        unique: true,
+        fields: ["trade_id"],
+      },
+            {
+        name: "uq_orders_account_idempotency",
+        unique: true,
+        fields: ["account_id", "idempotency_key"],
+      },
+      {
+        name: "idx_orders_account",
+        fields: ["account_id"],
+      },
+      {
+        name: "idx_orders_symbol",
+        fields: ["symbol"],
+      },
+      {
+        name: "idx_orders_status",
+        fields: ["status"],
+      },
+      {
+        name: "idx_orders_parent",
+        fields: ["parent_order_id"],
+      },
+      {
+        name: "idx_orders_account_status_created",
+        fields: ["account_id", "status", "created_at"],
+      },
+      {
+        name: "idx_orders_account_symbol_status",
+        fields: ["account_id", "symbol", "status"],
+      },
+    ],
   }
 );
 

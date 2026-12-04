@@ -19,7 +19,7 @@ const TradingOrderFill = sequelize.define(
 
     positionId: {
         type: DataTypes.BIGINT.UNSIGNED,
-        allowNull: true,
+        allowNull: false,
         field: "position_id",
       },
 
@@ -70,10 +70,25 @@ const TradingOrderFill = sequelize.define(
       defaultValue: DataTypes.NOW,
     },
   },
-  {
-    tableName: "trading_order_fills",
-    timestamps: false,
-  }
+{
+  tableName: "trading_order_fills",
+  timestamps: false,
+
+  indexes: [
+    {
+      name: "idx_fills_order",
+      fields: ["order_id"],
+    },
+    {
+      name: "idx_fills_account",
+      fields: ["account_id"],
+    },
+    {
+      name: "idx_fills_position",
+      fields: ["position_id"],
+    },
+  ],
+}
 );
 
 module.exports = TradingOrderFill;

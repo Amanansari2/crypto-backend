@@ -82,28 +82,55 @@ const placeMarketOrder = async (req, res) => {
       });
     }
 
-    const result = await tradingEngine.placeMarketOrder({
-      accountId,
-      symbol: req.body.symbol,
-      side: req.body.side,
-      quantity: req.body.quantity,
-      leverage: req.body.leverage,
-      marginMode: req.body.marginMode,
-      reduceOnly: req.body.reduceOnly,
-      tradeId: req.body.tradeId,
-      takeProfit: req.body.takeProfit,
-      stopLoss: req.body.stopLoss,
-    });
+  
+const result = await tradingEngine.placeMarketOrder({
+  accountId,
+  symbol: req.body.symbol,
+  side: req.body.side,
+  quantity: req.body.quantity,
+  leverage: req.body.leverage,
+  marginMode: req.body.marginMode,
+  reduceOnly: req.body.reduceOnly,
+  positionSide: req.body.positionSide ?? null,
+  reversePosition: req.body.reversePosition ?? false,
+  tradeId: req.body.tradeId,
+  takeProfit: req.body.takeProfit,
+  stopLoss: req.body.stopLoss,
+  idempotencyKey: req.get("Idempotency-Key") ?? req.body.idempotencyKey,
+});
 
     return res.status(201).json(result);
-  } catch (error) {
-    console.error("❌ Place market order error:", error.message);
+ 
+} catch (error) {
+  console.error("❌ Place market order error:", error);
 
-    return res.status(400).json({
-      success: false,
-      message: error.message,
-    });
+  let statusCode = 400;
+
+  // Idempotency key reused with a different request
+  if (
+    error.message ===
+    "Idempotency key already used with a different order request"
+  ) {
+    statusCode = 409;
   }
+
+  // Database / Sequelize errors
+  else if (
+    error.name?.startsWith("Sequelize") ||
+    error.name === "TimeoutError" ||
+    error.name === "ConnectionError"
+  ) {
+    statusCode = 500;
+  }
+
+  return res.status(statusCode).json({
+    success: false,
+    message:
+      statusCode === 500
+        ? "Internal server error while placing market order"
+        : error.message,
+  });
+}
 };
 
 const updateTpSl = async (req, res) => {
