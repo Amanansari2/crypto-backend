@@ -456,9 +456,7 @@ const remainingUnrealizedPnl =
   
    if (
   !Number.isFinite(oldBalance) ||
-  oldBalance < 0 ||
   !Number.isFinite(oldAvailableBalance) ||
-  oldAvailableBalance < 0 ||
   !Number.isFinite(oldUsedMargin) ||
   oldUsedMargin < 0 ||
   !Number.isFinite(toNumber(account.totalFees)) ||
@@ -468,32 +466,36 @@ const remainingUnrealizedPnl =
   throw new Error("Invalid trading account financial data");
 }
   
-      const newBalance =
-  oldBalance + realizedPnl;
+     const newBalance = round(
+  oldBalance + realizedPnl
+);
 
-      // const newAvailableBalance =
-      //   oldAvailableBalance +
-      //   releasedMargin +
-      //   realizedPnl -
-      //   fee;
-
-      const newAvailableBalance =
+const newAvailableBalance = round(
   oldAvailableBalance +
   releasedMargin +
-  realizedPnl;
-  
-      const newUsedMargin =
-        Math.max(
-          0,
-          oldUsedMargin -
-            releasedMargin
-        );
-  
-   const newTotalFees =
-  toNumber(account.totalFees) + fee;
+  realizedPnl
+);
 
-const newRealizedPnl =
-  toNumber(account.realizedPnl) + realizedPnl;
+const rawNewUsedMargin =
+  oldUsedMargin - releasedMargin;
+
+if (rawNewUsedMargin < -0.00000001) {
+  throw new Error(
+    `Margin accounting mismatch. Used margin: ${oldUsedMargin}, Released margin: ${releasedMargin}`
+  );
+}
+
+const newUsedMargin = round(
+  Math.max(0, rawNewUsedMargin)
+);
+
+const newTotalFees = round(
+  toNumber(account.totalFees) + fee
+);
+
+const newRealizedPnl = round(
+  toNumber(account.realizedPnl) + realizedPnl
+);
 
 if (
   !Number.isFinite(newBalance) ||
@@ -501,9 +503,6 @@ if (
   !Number.isFinite(newUsedMargin) ||
   !Number.isFinite(newTotalFees) ||
   !Number.isFinite(newRealizedPnl) ||
-  newBalance < 0 ||
-  newAvailableBalance < 0 ||
-  newUsedMargin < 0 ||
   newTotalFees < 0
 ) {
   throw new Error("Invalid account financial calculation");
@@ -542,13 +541,9 @@ if (
           amount:
             round(releasedMargin),
   
-          balanceBefore:
-            round(oldBalance + realizedPnl),
-  
-          balanceAfter:
-            round(
-              newBalance 
-            ),
+         balanceBefore: round(oldBalance),
+
+balanceAfter: round(oldBalance),
   
           referenceType: "ORDER",
   
@@ -638,34 +633,48 @@ if (
   
       await transaction.commit();
 
-      if (remainingQuantity <= 0) {
-        console.log(
-          `📴 POSITION CLOSED | ${symbol} | tradeId=${tradeId}`
-        );
-      
-        marketStream.releaseSymbol(
+    if (remainingQuantity <= 0) {
+  console.log(
+    `📴 POSITION CLOSED | ${symbol} | tradeId=${tradeId}`
+  );
+
+  try {
+    const remainingOpenPositions =
+      await TradingPosition.count({
+        where: {
           symbol,
-          "position" 
-        );
+          status: "OPEN",
+        },
+      });
 
-        marketStream.releaseSharedData(symbol);
-        const { releaseTpSlSymbolIfUnused } = require(
-  "../risk/tp_sl_execution.service"
-);
+    if (remainingOpenPositions === 0) {
+      marketStream.releaseSymbol(symbol, "position");
+      marketStream.releaseSharedData(symbol);
+    }
 
-await releaseTpSlSymbolIfUnused(symbol);
+    const {
+      releaseTpSlSymbolIfUnused,
+    } = require("../risk/tp_sl_execution.service");
 
+    await releaseTpSlSymbolIfUnused(symbol);
 
-        sendToAccount(accountId, {
-      type: "POSITION_CLOSED",
-      accountId,
-      positionId: position.id,
-      tradeId,
-      symbol,
-      status: "CLOSED",
-      timestamp: Date.now(),
-        });
-      }
+  } catch (syncError) {
+    console.error(
+      `❌ POSITION SUBSCRIPTION CLEANUP FAILED | ${symbol}`,
+      syncError.message
+    );
+  }
+
+  sendToAccount(accountId, {
+    type: "POSITION_CLOSED",
+    accountId,
+    positionId: position.id,
+    tradeId,
+    symbol,
+    status: "CLOSED",
+    timestamp: Date.now(),
+  });
+}
   
       return {
         success: true,

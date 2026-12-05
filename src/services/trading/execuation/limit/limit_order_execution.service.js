@@ -15,7 +15,7 @@ const marketEvents = require(
 const { sendToAccount } = require(
   "../../../../websocket/trading_client_ws.service"
 );
- 
+
 const sequelize = require("../../../../config/db");
 
 const {
@@ -24,13 +24,23 @@ const {
   calculateFee,
 } = require("../../calculations/trading_calculation.service");
 
+const {
+  applyPositionFill,
+} = require("../../positions/position_engine.service");
+
+const {
+  registerTpSlSymbol,
+  releaseTpSlSymbolIfUnused,
+} = require("../../risk/tp_sl_execution.service");
+
 // --------------------------------------------------
 // State
 // --------------------------------------------------
 
 const requiredSymbols = new Set();
 const executingOrderIds = new Set();
-const checkingSymbols = new Set();
+const checkingSymbols = new Map();
+const symbolSyncQueues = new Map();
 let listenerAttached = false;
 
 // --------------------------------------------------
@@ -86,6 +96,56 @@ const releaseLimitOrderSymbol = (symbol) => {
 };
 
 // --------------------------------------------------
+// Synchronize LIMIT order market-data subscription
+// --------------------------------------------------
+
+const syncLimitOrderSymbol = async (symbol) => {
+  if (!symbol) return;
+
+  const normalizedSymbol = String(symbol)
+    .trim()
+    .toUpperCase();
+
+  if (!normalizedSymbol) return;
+
+  const previousSync =
+    symbolSyncQueues.get(normalizedSymbol) ||
+    Promise.resolve();
+
+  const currentSync = previousSync
+    .catch(() => {})
+    .then(async () => {
+      const openOrderCount = await TradingOrder.count({
+        where: {
+          symbol: normalizedSymbol,
+          orderType: "LIMIT",
+          status: ["OPEN", "PARTIALLY_FILLED"],
+        },
+      });
+
+      if (openOrderCount > 0) {
+        requireLimitOrderSymbol(normalizedSymbol);
+      } else {
+        releaseLimitOrderSymbol(normalizedSymbol);
+      }
+
+      return openOrderCount;
+    });
+
+  symbolSyncQueues.set(normalizedSymbol, currentSync);
+
+  try {
+    return await currentSync;
+  } finally {
+    if (
+      symbolSyncQueues.get(normalizedSymbol) === currentSync
+    ) {
+      symbolSyncQueues.delete(normalizedSymbol);
+    }
+  }
+};
+
+// --------------------------------------------------
 // Load OPEN limit orders
 // --------------------------------------------------
 
@@ -93,7 +153,7 @@ const loadOpenLimitOrders = async () => {
   const orders = await TradingOrder.findAll({
     where: {
       orderType: "LIMIT",
-      status: "OPEN",
+      status: ["OPEN", "PARTIALLY_FILLED"],
     },
     attributes: [
       "id",
@@ -103,6 +163,7 @@ const loadOpenLimitOrders = async () => {
       "side",
       "quantity",
       "price",
+      "filledQuantity",
       "leverage",
       "marginMode",
       "reduceOnly",
@@ -169,97 +230,18 @@ const shouldTriggerLimitOrder = (
   return false;
 };
 
-// --------------------------------------------------
-// Check all open orders
-// --------------------------------------------------
-
-// const checkOpenLimitOrders = async () => {
-//   const orders = await TradingOrder.findAll({
-//     where: {
-//       orderType: "LIMIT",
-//       status: "OPEN",
-//     },
-//   });
-
-//   for (const order of orders) {
-//      // ----------------------------------------------
-//   // Prevent duplicate execution
-//   // ----------------------------------------------
-
-//     if (executingOrderIds.has(order.id)) {
-//     continue;
-//   }
-
-//     const symbol = String(order.symbol)
-//       .trim()
-//       .toUpperCase();
-
-//     const marketData =
-//       marketStream.getMarketData(symbol);
-
-//     if (!marketData) {
-//       continue;
-//     }
-
-//     const triggered =
-//       shouldTriggerLimitOrder(
-//         order,
-//         marketData
-//       );
-
-//     if (!triggered) {
-//       continue;
-//     }
-//      // ----------------------------------------------
-//     // Mark order as executing
-//     // ----------------------------------------------
-
-//       executingOrderIds.add(order.id);
-
-//     // console.log(
-//     //   `🎯 LIMIT ORDER TRIGGERED | ${order.side} ${order.quantity} ${symbol} @ ${order.price}`
-//     // );
-
-//     try {
-//       await executeLimitOrder(
-//         order,
-//         marketData
-//       );
-//     } catch (error) {
-//       console.error(
-//         `❌ LIMIT ORDER EXECUTION FAILED | orderId=${order.id}`,
-//         error.message
-//       );
-//     } finally {
-//       executingOrderIds.delete(order.id);
-//     }
-//   }
-
-// };
 
 
 
-const checkOpenLimitOrders = async (symbol = null) => {
+const runOpenLimitOrderScan = async (symbol = null) => {
   const normalizedSymbol = symbol
     ? String(symbol).trim().toUpperCase()
     : null;
 
-  // Prevent overlapping scans for the same symbol.
-  if (
-    normalizedSymbol &&
-    checkingSymbols.has(normalizedSymbol)
-  ) {
-    return;
-  }
-
-  if (normalizedSymbol) {
-    checkingSymbols.add(normalizedSymbol);
-  }
-
   try {
     const where = {
       orderType: "LIMIT",
-      status: "OPEN",
+      status: ["OPEN", "PARTIALLY_FILLED"],
     };
 
     // Only fetch orders belonging to the updated symbol.
@@ -277,6 +259,7 @@ const checkOpenLimitOrders = async (symbol = null) => {
         "side",
         "quantity",
         "price",
+        "filledQuantity",
         "leverage",
         "marginMode",
         "reduceOnly",
@@ -287,39 +270,76 @@ const checkOpenLimitOrders = async (symbol = null) => {
       order: [["id", "ASC"]],
     });
 
-    for (const order of orders) {
-      if (executingOrderIds.has(order.id)) {
-        continue;
-      }
+const availableLiquidityBySymbol = new Map();
 
-      const orderSymbol = String(order.symbol)
-        .trim()
-        .toUpperCase();
+for (const order of orders) {
+  if (executingOrderIds.has(order.id)) {
+    continue;
+  }
 
-      const marketData =
-        marketStream.getMarketData(orderSymbol);
+  const orderSymbol = String(order.symbol)
+    .trim()
+    .toUpperCase();
 
-      if (!marketData) {
-        continue;
-      }
+  const marketData = marketStream.getMarketData(orderSymbol);
 
-      if (!shouldTriggerLimitOrder(order, marketData)) {
-        continue;
-      }
+ 
 
-      executingOrderIds.add(order.id);
+  if (!marketData) {
+    continue;
+  }
 
-      try {
-        await executeLimitOrder(order, marketData);
-      } catch (error) {
-        console.error(
-          `❌ LIMIT ORDER EXECUTION FAILED | orderId=${order.id}`,
-          error.stack || error
-        );
-      } finally {
-        executingOrderIds.delete(order.id);
-      }
+  // Maintain independent liquidity for every symbol.
+  if (!availableLiquidityBySymbol.has(orderSymbol)) {
+    availableLiquidityBySymbol.set(orderSymbol, {
+      BUY: Math.max(0, Number(marketData.askQuantity) || 0),
+      SELL: Math.max(0, Number(marketData.bidQuantity) || 0),
+    });
+  }
+
+  const availableLiquidity =
+    availableLiquidityBySymbol.get(orderSymbol);
+
+  if (!shouldTriggerLimitOrder(order, marketData)) {
+    continue;
+  }
+
+  executingOrderIds.add(order.id);
+
+  try {
+    const executionResult = await executeLimitOrder(
+      order,
+      marketData,
+      availableLiquidity
+    );
+
+    if (
+      executionResult?.success &&
+      executionResult.executedQuantity > 0
+    ) {
+      const orderSide = String(order.side).toUpperCase();
+
+      availableLiquidity[orderSide] = Math.max(
+        0,
+        Number(
+          (
+            availableLiquidity[orderSide] -
+            executionResult.executedQuantity
+          ).toFixed(8)
+        )
+      );
     }
+  } catch (error) {
+    console.error(
+      `❌ LIMIT ORDER EXECUTION FAILED | orderId=${order.id}`,
+      error.stack || error
+    );
+  } finally {
+    executingOrderIds.delete(order.id);
+  }
+}
+
+   
   } catch (error) {
     console.error(
       "❌ LIMIT ORDER SCAN FAILED",
@@ -334,12 +354,99 @@ const checkOpenLimitOrders = async (symbol = null) => {
     );
 
     throw error;
-  } finally {
-    if (normalizedSymbol) {
-      checkingSymbols.delete(normalizedSymbol);
-    }
   }
 };
+
+
+
+
+const checkOpenLimitOrders = async (symbol = null) => {
+  const normalizedSymbol = symbol
+    ? String(symbol).trim().toUpperCase()
+    : null;
+
+  
+// Global scan: route every symbol through its own queue.
+if (!normalizedSymbol) {
+  const openOrders = await TradingOrder.findAll({
+    where: {
+      orderType: "LIMIT",
+      status: ["OPEN", "PARTIALLY_FILLED"],
+    },
+    attributes: ["symbol"],
+    group: ["symbol"],
+    raw: true,
+  });
+
+  const symbols = openOrders
+    .map((order) => String(order.symbol).trim().toUpperCase())
+    .filter(Boolean);
+
+  const results = [];
+
+  for (const currentSymbol of symbols) {
+    const result = await checkOpenLimitOrders(currentSymbol);
+    results.push(result);
+  }
+
+  return results;
+}
+
+
+  let state = checkingSymbols.get(normalizedSymbol);
+
+  if (!state) {
+    state = {
+      running: false,
+      pending: false,
+      waiters: [],
+    };
+
+    checkingSymbols.set(normalizedSymbol, state);
+  }
+
+  return new Promise((resolve, reject) => {
+    // All requests during one active scan share one pending scan.
+    state.pending = true;
+    state.waiters.push({ resolve, reject });
+
+    if (state.running) {
+      return;
+    }
+
+    state.running = true;
+
+    void (async () => {
+      while (state.pending) {
+        state.pending = false;
+
+        const currentWaiters = state.waiters;
+        state.waiters = [];
+
+        try {
+          const result = await runOpenLimitOrderScan(
+            normalizedSymbol
+          );
+
+          for (const waiter of currentWaiters) {
+            waiter.resolve(result);
+          }
+        } catch (error) {
+          for (const waiter of currentWaiters) {
+            waiter.reject(error);
+          }
+        }
+      }
+
+      state.running = false;
+
+      if (checkingSymbols.get(normalizedSymbol) === state) {
+        checkingSymbols.delete(normalizedSymbol);
+      }
+    })();
+  });
+};
+
 
 
 
@@ -350,7 +457,8 @@ const checkOpenLimitOrders = async (symbol = null) => {
 
 const executeLimitOrder = async (
   order,
-  marketData
+  marketData,
+  availableLiquidity
 ) => {
   const transaction =
     await sequelize.transaction();
@@ -365,7 +473,7 @@ const executeLimitOrder = async (
         where: {
           id: order.id,
           orderType: "LIMIT",
-          status: "OPEN",
+          status: ["OPEN", "PARTIALLY_FILLED"],
         },
         transaction,
         lock: transaction.LOCK.UPDATE,
@@ -393,23 +501,49 @@ const executeLimitOrder = async (
       .trim()
       .toUpperCase();
 
-    const quantity =
-      Number(lockedOrder.quantity);
+const originalQuantity = Number(lockedOrder.quantity);
+const alreadyFilledQuantity = Number(lockedOrder.filledQuantity || 0);
+const leverage = Number(lockedOrder.leverage);
+const limitPrice = Number(lockedOrder.price);
 
-    const leverage =
-      Number(lockedOrder.leverage);
+const remainingQuantity = Number(
+  (originalQuantity - alreadyFilledQuantity).toFixed(8)
+);
 
-    const limitPrice =
-      Number(lockedOrder.price);
+if (
+  !["BUY", "SELL"].includes(side) ||
+  !Number.isFinite(originalQuantity) ||
+  originalQuantity <= 0 ||
+  !Number.isFinite(alreadyFilledQuantity) ||
+  alreadyFilledQuantity < 0 ||
+  alreadyFilledQuantity >= originalQuantity ||
+  !Number.isFinite(remainingQuantity) ||
+  remainingQuantity <= 0 ||
+  !Number.isFinite(leverage) ||
+  leverage < 1 ||
+  !Number.isFinite(limitPrice) ||
+  limitPrice <= 0
+) {
+  throw new Error(
+    `Invalid LIMIT order execution data | orderId=${lockedOrder.id}`
+  );
+}
 
     const freshMarketData =
       marketStream.getMarketData(symbol);
+
 
     if (!freshMarketData) {
       throw new Error(
         `Live market data unavailable for ${symbol}`
       );
     }
+
+    if (!marketStream.isPriceFresh(symbol)) {
+  throw new Error(
+    `Market data for ${symbol} is stale. LIMIT execution skipped.`
+  );
+}
 
     // --------------------------------------------------
     // Verify trigger again after acquiring DB lock
@@ -424,6 +558,47 @@ const executeLimitOrder = async (
       await transaction.rollback();
       return;
     }
+
+
+    // --------------------------------------------------
+// Validate fresh available liquidity
+// --------------------------------------------------
+
+const freshSideLiquidity = Number(
+  side === "BUY"
+    ? freshMarketData.askQuantity
+    : freshMarketData.bidQuantity
+);
+
+const availableSideLiquidity = Number(
+  side === "BUY"
+    ? availableLiquidity?.BUY
+    : availableLiquidity?.SELL
+);
+
+if (
+  !Number.isFinite(freshSideLiquidity) ||
+  freshSideLiquidity <= 0 ||
+  !Number.isFinite(availableSideLiquidity) ||
+  availableSideLiquidity <= 0
+) {
+  await transaction.rollback();
+  return;
+}
+
+// Never exceed the scan budget or fresh market liquidity.
+let quantity = Number(
+  Math.min(
+    remainingQuantity,
+    availableSideLiquidity,
+    freshSideLiquidity
+  ).toFixed(8)
+);
+
+if (quantity <= 0) {
+  await transaction.rollback();
+  return;
+}
 
     // --------------------------------------------------
     // Execution price
@@ -448,13 +623,13 @@ const executeLimitOrder = async (
     // --------------------------------------------------
 
     if (side === "BUY" &&
-        executionPrice > limitPrice) {
+      executionPrice > limitPrice) {
       await transaction.rollback();
       return;
     }
 
     if (side === "SELL" &&
-        executionPrice < limitPrice) {
+      executionPrice < limitPrice) {
       await transaction.rollback();
       return;
     }
@@ -463,33 +638,31 @@ const executeLimitOrder = async (
     // Position values
     // --------------------------------------------------
 
-    const positionSide =
-      side === "BUY"
-        ? "LONG"
-        : "SHORT";
 
-    // const notional =
-    //   quantity * executionPrice;
+    let notional = calculateNotional(quantity, executionPrice);
 
-    // const margin =
-    //   notional / leverage;
-
-    // const FEE_RATE = Number(
-    //   process.env.TRADING_FEE_RATE || 0.0004
-    // );
-
-    // const fee =
-    //   notional * FEE_RATE;
-
-    const notional = calculateNotional(quantity, executionPrice);
-
-const margin = calculateMargin(notional, leverage);
+    let margin = calculateMargin(notional, leverage);
 
 const FEE_RATE = Number(
   process.env.TRADING_FEE_RATE || 0.0004
 );
 
-const fee = calculateFee(notional, FEE_RATE);
+if (
+  !Number.isFinite(notional) ||
+  notional <= 0 ||
+  !Number.isFinite(margin) ||
+  margin < 0 ||
+  !Number.isFinite(FEE_RATE) ||
+  FEE_RATE < 0
+) {
+  throw new Error("Invalid LIMIT execution financial values");
+}
+
+let fee = calculateFee(notional, FEE_RATE);
+
+if (!Number.isFinite(fee) || fee < 0) {
+  throw new Error("Invalid LIMIT execution fee");
+}
 
     // --------------------------------------------------
     // Get account with lock
@@ -513,32 +686,193 @@ const fee = calculateFee(notional, FEE_RATE);
     }
 
     // --------------------------------------------------
+// Validate REDUCE-ONLY position before execution
+// --------------------------------------------------
+
+const isReduceOnly = Boolean(lockedOrder.reduceOnly);
+
+let cancelRemainingReduceOnly = false;
+
+
+if (isReduceOnly) {
+  const positionWhere = {
+    accountId: lockedOrder.accountId,
+    symbol,
+    status: "OPEN",
+  };
+
+  if (account.positionMode === "HEDGE") {
+    positionWhere.side = lockedOrder.positionSide;
+  }
+
+  const positions = await TradingPosition.findAll({
+    where: positionWhere,
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+
+  if (positions.length > 1) {
+    throw new Error(
+      `Multiple OPEN positions found for REDUCE-ONLY order ${lockedOrder.id}`
+    );
+  }
+
+  const position = positions[0];
+
+  if (!position) {
+   const savedData = lockedOrder.idempotencyResponse
+  ? typeof lockedOrder.idempotencyResponse === "string"
+    ? JSON.parse(lockedOrder.idempotencyResponse)
+    : lockedOrder.idempotencyResponse
+  : null;
+
+if (savedData?.response?.order) {
+  savedData.response.order.status = "CANCELLED";
+}
+
+await lockedOrder.update(
+  {
+    status: "CANCELLED",
+    ...(savedData
+      ? { idempotencyResponse: JSON.stringify(savedData) }
+      : {}),
+  },
+  { transaction }
+);
+
+    await transaction.commit();
+
+    try {
+      await syncLimitOrderSymbol(symbol);
+    } catch (error) {
+      console.error("LIMIT subscription sync failed:", error.message);
+    }
+
+    try {
+      sendToAccount(lockedOrder.accountId, {
+        type: "LIMIT_ORDER_CANCELLED",
+        orderId: lockedOrder.id,
+        symbol,
+        status: "CANCELLED",
+        reason: "REDUCE_ONLY_POSITION_NOT_FOUND",
+        timestamp: Date.now(),
+      });
+    } catch (error) {
+      console.error("Cancellation notification failed:", error.message);
+    }
+
+    return {
+      success: true,
+      executedQuantity: 0,
+      cancelled: true,
+      order: lockedOrder,
+    };
+  }
+
+  const positionQuantity = Number(position.quantity);
+  const positionSide = String(position.side).toUpperCase();
+
+  const expectedCloseSide =
+    positionSide === "LONG" ? "SELL" : "BUY";
+
+  if (
+    !Number.isFinite(positionQuantity) ||
+    positionQuantity <= 0 ||
+    side !== expectedCloseSide
+  ) {
+   const savedData = lockedOrder.idempotencyResponse
+  ? typeof lockedOrder.idempotencyResponse === "string"
+    ? JSON.parse(lockedOrder.idempotencyResponse)
+    : lockedOrder.idempotencyResponse
+  : null;
+
+if (savedData?.response?.order) {
+  savedData.response.order.status = "CANCELLED";
+}
+
+await lockedOrder.update(
+  {
+    status: "CANCELLED",
+    ...(savedData
+      ? { idempotencyResponse: JSON.stringify(savedData) }
+      : {}),
+  },
+  { transaction }
+);
+
+    await transaction.commit();
+
+    try {
+      await syncLimitOrderSymbol(symbol);
+    } catch (error) {
+      console.error("LIMIT subscription sync failed:", error.message);
+    }
+
+    try {
+      sendToAccount(lockedOrder.accountId, {
+        type: "LIMIT_ORDER_CANCELLED",
+        orderId: lockedOrder.id,
+        symbol,
+        status: "CANCELLED",
+        reason: "REDUCE_ONLY_POSITION_MISMATCH",
+        timestamp: Date.now(),
+      });
+    } catch (error) {
+      console.error("Cancellation notification failed:", error.message);
+    }
+
+    return {
+      success: true,
+      executedQuantity: 0,
+      cancelled: true,
+      order: lockedOrder,
+    };
+  }
+
+  if (remainingQuantity > positionQuantity + 0.00000001) {
+    quantity = Number(
+      Math.min(quantity, positionQuantity).toFixed(8)
+    );
+
+    cancelRemainingReduceOnly = true;
+  }
+
+  if (quantity <= 0) {
+    throw new Error("Invalid REDUCE-ONLY execution quantity");
+  }
+}
+
+notional = calculateNotional(quantity, executionPrice);
+margin = calculateMargin(notional, leverage);
+fee = calculateFee(notional, FEE_RATE);
+
+if (
+  !Number.isFinite(notional) ||
+  notional <= 0 ||
+  !Number.isFinite(margin) ||
+  margin < 0 ||
+  !Number.isFinite(fee) ||
+  fee < 0
+) {
+  throw new Error("Invalid adjusted LIMIT execution values");
+}
+
+    // --------------------------------------------------
     // Reserved values from LIMIT creation
     // --------------------------------------------------
 
-    // const reservedNotional =
-    //   quantity * limitPrice;
-
-    // const reservedMargin =
-    //   reservedNotional / leverage;
-
-    // const reservedFee =
-    //   reservedNotional * FEE_RATE;
 
     const reservedNotional = calculateNotional(
-  quantity,
-  limitPrice
-);
+      quantity,
+      limitPrice
+    );
 
-const reservedMargin = calculateMargin(
-  reservedNotional,
-  leverage
-);
 
-// const reservedFee = calculateFee(
-//   reservedNotional,
-//   FEE_RATE
-// );
+    const reservedMargin = isReduceOnly
+      ? 0
+      : calculateMargin(reservedNotional, leverage);
+
+
 
     // --------------------------------------------------
     // Account current values
@@ -569,139 +903,203 @@ const reservedMargin = calculateMargin(
     //   (reservedFee - fee);
 
 
-const additionalMarginRequired =
-  Math.max(0, margin - reservedMargin);
-
-if (oldAvailableBalance < additionalMarginRequired) {
-  throw new Error(
-    `Insufficient available balance for margin adjustment. Required: ${additionalMarginRequired}, Available: ${oldAvailableBalance}`
-  );
-}
-
-    const newBalance =
-  oldBalance;
-
-const newAvailableBalance =
-  oldAvailableBalance +
-  (reservedMargin - margin);
-
-    const newUsedMargin =
-      oldUsedMargin -
-      reservedMargin +
-      margin;
-
-    const newTotalFees =
-      oldTotalFees + fee;
 
     // --------------------------------------------------
     // Create position
     // --------------------------------------------------
 
-    const position =
-      await TradingPosition.create(
-        {
-          tradeId:
-            lockedOrder.tradeId,
+    const rawMarkPrice = Number(freshMarketData.markPrice);
+const executionMarkPrice =
+  Number.isFinite(rawMarkPrice) && rawMarkPrice > 0
+    ? rawMarkPrice
+    : executionPrice;
 
-          accountId:
-            lockedOrder.accountId,
+    const positionResult = await applyPositionFill({
+      accountId: lockedOrder.accountId,
+      symbol,
+      orderSide: side,
+      quantity,
+      price: executionPrice,
+      markPrice: executionMarkPrice,
+      leverage,
+      marginMode: lockedOrder.marginMode,
+      positionSide: lockedOrder.positionSide || null,
+      reduceOnly: Boolean(lockedOrder.reduceOnly),
+      takeProfit: lockedOrder.takeProfit,
+      stopLoss: lockedOrder.stopLoss,
+      transaction,
+    });
 
-          symbol,
+    const position = positionResult.position;
 
-          side: positionSide,
+    const netMarginChange = Number(
+      positionResult.netMarginChange
+    );
 
-          quantity,
+    const realizedPnl = Number(
+      positionResult.realizedPnl
+    );
 
-          entryPrice:
-            executionPrice,
+    const fillSegments = positionResult.fillSegments;
 
-          markPrice:
-            Number(
-              freshMarketData.markPrice ||
-              executionPrice
-            ),
+if (!Array.isArray(fillSegments) || fillSegments.length === 0) {
+  throw new Error("Invalid position fill segments");
+}
 
-          leverage,
+let totalSegmentQuantity = 0;
 
-          marginMode:
-            lockedOrder.marginMode,
+for (const segment of fillSegments) {
+  const segmentQuantity = Number(segment.quantity);
+  const segmentRealizedPnl = Number(segment.realizedPnl);
 
-          margin:
-            Number(margin.toFixed(8)),
+  if (
+    !segment.positionId ||
+    !Number.isFinite(segmentQuantity) ||
+    segmentQuantity <= 0 ||
+    !Number.isFinite(segmentRealizedPnl)
+  ) {
+    throw new Error("Invalid position fill segment data");
+  }
 
-          unrealizedPnl: 0,
+  totalSegmentQuantity += segmentQuantity;
+}
 
-          realizedPnl: 0,
+if (Math.abs(totalSegmentQuantity - quantity) > 0.00000001) {
+  throw new Error(
+    `Fill segment quantity mismatch | expected=${quantity} actual=${totalSegmentQuantity}`
+  );
+}
 
-          liquidationPrice: null,
+    if (
+      !Number.isFinite(netMarginChange) ||
+      !Number.isFinite(realizedPnl)
+    ) {
+      throw new Error("Invalid position accounting result");
+    }
 
-          takeProfit:
-            lockedOrder.takeProfit,
-
-          stopLoss:
-            lockedOrder.stopLoss,
-
-          status: "OPEN",
-        },
-        {
-          transaction,
-        }
+    if (isReduceOnly && netMarginChange > 0) {
+      throw new Error(
+        "Reduce-only execution cannot require additional margin"
       );
+    }
+
+    const additionalMarginRequired = Math.max(
+      0,
+      netMarginChange - reservedMargin
+    );
+
+    if (oldAvailableBalance < additionalMarginRequired) {
+      throw new Error("Insufficient available balance for margin adjustment");
+    }
+
+    const newBalance = oldBalance + realizedPnl;
+
+    const newAvailableBalance =
+      oldAvailableBalance +
+      reservedMargin -
+      netMarginChange +
+      realizedPnl;
+
+    const newUsedMargin =
+      oldUsedMargin -
+      reservedMargin +
+      netMarginChange;
+
+    const newTotalFees = oldTotalFees + fee;
 
     // --------------------------------------------------
     // Create fill
     // --------------------------------------------------
 
-    const fill =
-      await TradingOrderFill.create(
-        {
-          orderId:
-            lockedOrder.id,
+   const fills = [];
 
-          accountId:
-            lockedOrder.accountId,
+const totalExecutionFee = Number(fee.toFixed(8));
+let allocatedFee = 0;
 
-          positionId:
-            position.id,
+for (let i = 0; i < fillSegments.length; i++) {
+  const segment = fillSegments[i];
 
-          symbol,
+  let segmentFee;
 
-          side,
+  if (i === fillSegments.length - 1) {
+    // Last segment receives the rounding remainder.
+    segmentFee = Number(
+      (totalExecutionFee - allocatedFee).toFixed(8)
+    );
+  } else {
+    segmentFee = Number(
+      (
+        totalExecutionFee *
+        (Number(segment.quantity) / quantity)
+      ).toFixed(8)
+    );
 
-          quantity,
+    allocatedFee = Number(
+      (allocatedFee + segmentFee).toFixed(8)
+    );
+  }
 
-          price:
-            executionPrice,
+  const fill = await TradingOrderFill.create(
+    {
+      orderId: lockedOrder.id,
+      accountId: lockedOrder.accountId,
+      positionId: segment.positionId,
+      symbol,
+      side,
+      quantity: Number(segment.quantity),
+      price: executionPrice,
+      fee: segmentFee,
+      realizedPnl: Number(segment.realizedPnl),
+    },
+    { transaction }
+  );
 
-          fee,
-
-          realizedPnl: 0,
-        },
-        {
-          transaction,
-        }
-      );
-
+  fills.push(fill);
+}
     // --------------------------------------------------
     // Update LIMIT order
     // --------------------------------------------------
 
-    await lockedOrder.update(
-      {
-        status: "FILLED",
+   const newFilledQuantity = Number(
+  (alreadyFilledQuantity + quantity).toFixed(8)
+);
 
-        filledQuantity:
-          quantity,
+const isFullyFilled =
+  newFilledQuantity >= originalQuantity - 0.00000001;
 
-        averagePrice:
-          executionPrice,
+const newOrderStatus = cancelRemainingReduceOnly
+  ? "CANCELLED"
+  : isFullyFilled
+    ? "FILLED"
+    : "PARTIALLY_FILLED";
 
-        fee,
-      },
-      {
-        transaction,
-      }
-    );
+const previousAveragePrice =
+  Number(lockedOrder.averagePrice || 0);
+
+const newAveragePrice = Number(
+  (
+    (
+      alreadyFilledQuantity * previousAveragePrice +
+      quantity * executionPrice
+    ) / newFilledQuantity
+  ).toFixed(8)
+);
+
+const cumulativeFee = Number(
+  (Number(lockedOrder.fee || 0) + fee).toFixed(8)
+);
+
+await lockedOrder.update(
+  {
+    status: newOrderStatus,
+    filledQuantity: newFilledQuantity,
+    averagePrice: newAveragePrice,
+    fee: cumulativeFee,
+  },
+  {
+    transaction,
+  }
+);
 
     // --------------------------------------------------
     // Update account
@@ -734,81 +1132,98 @@ const newAvailableBalance =
       }
     );
 
-    // --------------------------------------------------
-    // Update reserved MARGIN transaction
-    // --------------------------------------------------
 
-    const marginTransaction =
-      await TradingTransaction.findOne({
-        where: {
-          accountId:
-            lockedOrder.accountId,
+   // --------------------------------------------------
+// Update idempotency response after execution
+// --------------------------------------------------
 
-          type: "MARGIN",
+if (lockedOrder.idempotencyResponse) {
+  const savedData =
+    typeof lockedOrder.idempotencyResponse === "string"
+      ? JSON.parse(lockedOrder.idempotencyResponse)
+      : lockedOrder.idempotencyResponse;
 
-          referenceType: "ORDER",
+  if (savedData?.response?.order) {
+    savedData.response.order.status = newOrderStatus;
+    savedData.response.order.filledQuantity = newFilledQuantity;
+    savedData.response.order.averagePrice = newAveragePrice;
+    savedData.response.order.fee = cumulativeFee;
+    savedData.response.order.remainingQuantity = Number(
+      (originalQuantity - newFilledQuantity).toFixed(8)
+    );
+  }
 
-          referenceId:
-            lockedOrder.id,
-        },
-        transaction,
-        lock: transaction.LOCK.UPDATE,
-      });
+  await lockedOrder.update(
+    {
+      idempotencyResponse: JSON.stringify(savedData),
+    },
+    { transaction }
+  );
+}
+  
 
-    if (marginTransaction) {
-      await marginTransaction.update(
-        {
-          amount:
-            -Number(
-              margin.toFixed(8)
-            ),
 
-          description:
-            `Margin used for filled LIMIT ${side} ${quantity} ${symbol}`,
-        },
-        {
-          transaction,
-        }
-      );
-    }
 
-    // --------------------------------------------------
-    // Update reserved FEE transaction
-    // --------------------------------------------------
+ // --------------------------------------------------
+// Update reserved MARGIN transaction
+// --------------------------------------------------
 
-    const feeTransaction =
-      await TradingTransaction.findOne({
-        where: {
-          accountId:
-            lockedOrder.accountId,
+const marginTransaction = await TradingTransaction.findOne({
+  where: {
+    accountId: lockedOrder.accountId,
+    type: "MARGIN",
+    referenceType: "ORDER",
+    referenceId: lockedOrder.id,
+  },
+  transaction,
+  lock: transaction.LOCK.UPDATE,
+});
 
-          type: "FEE",
+if (!marginTransaction) {
+  throw new Error(
+    `Reserved MARGIN transaction not found | orderId=${lockedOrder.id}`
+  );
+}
 
-          referenceType: "ORDER",
+const previousMarginAmount = Number(
+  marginTransaction.amount
+);
 
-          referenceId:
-            lockedOrder.id,
-        },
-        transaction,
-        lock: transaction.LOCK.UPDATE,
-      });
+if (
+  !Number.isFinite(previousMarginAmount) ||
+  previousMarginAmount > 0.00000001
+) {
+  throw new Error(
+    `Invalid reserved MARGIN ledger amount | orderId=${lockedOrder.id}`
+  );
+}
 
-    if (feeTransaction) {
-      await feeTransaction.update(
-        {
-          amount:
-            -Number(
-              fee.toFixed(8)
-            ),
+// Existing amount is negative.
+// Adding the consumed reservation reduces its negative value.
+let updatedMarginAmount = Number(
+  (previousMarginAmount + reservedMargin).toFixed(8)
+);
 
-          description:
-            `Trading fee for filled LIMIT ${symbol}`,
-        },
-        {
-          transaction,
-        }
-      );
-    }
+if (updatedMarginAmount > 0.00000001) {
+  throw new Error(
+    `Reserved MARGIN ledger mismatch | orderId=${lockedOrder.id}`
+  );
+}
+
+if (Math.abs(updatedMarginAmount) < 0.00000001) {
+  updatedMarginAmount = 0;
+}
+
+await marginTransaction.update(
+  {
+    amount: updatedMarginAmount,
+    description:
+      `LIMIT ${side} ${symbol} | Filled: ${newFilledQuantity}/${originalQuantity}`,
+  },
+  {
+    transaction,
+  }
+);
 
     // --------------------------------------------------
     // Commit
@@ -816,39 +1231,98 @@ const newAvailableBalance =
 
     await transaction.commit();
 
-    console.log(
-      `✅ LIMIT ORDER FILLED | orderId=${lockedOrder.id} | ` +
-      `${side} ${quantity} ${symbol} @ ${executionPrice}`
+    // Sync symbol subscription after order execution.
+if (
+  lockedOrder.status === "FILLED" ||
+  lockedOrder.status === "CANCELLED"
+) {
+  try {
+    await syncLimitOrderSymbol(symbol);
+  } catch (syncError) {
+    console.error(
+      `❌ LIMIT ORDER SUBSCRIPTION SYNC FAILED | orderId=${lockedOrder.id}`,
+      syncError.message
     );
+  }
+}
+
+
+
+
+// ----------------------------------------------
+// Synchronize TP/SL monitoring after LIMIT fill
+// ----------------------------------------------
+
+try {
+  const openPositionCount = await TradingPosition.count({
+    where: {
+      symbol,
+      status: "OPEN",
+    },
+  });
+
+  if (openPositionCount > 0) {
+    await registerTpSlSymbol(symbol);
+  } else {
+    await releaseTpSlSymbolIfUnused(symbol);
+  }
+} catch (tpSlSyncError) {
+  console.error(
+    `❌ LIMIT TP/SL SUBSCRIPTION SYNC FAILED | symbol=${symbol}`,
+    tpSlSyncError.message
+  );
+}
+
+   console.log(
+  `✅ LIMIT ORDER ${lockedOrder.status} | orderId=${lockedOrder.id} | ` +
+  `${side} ${quantity} ${symbol} @ ${executionPrice}`
+);
 
     console.log(
-      `📌 LIMIT POSITION CREATED | positionId=${position.id} | ` +
-      `${positionSide} ${quantity} ${symbol}`
+      `📌 LIMIT POSITION ${positionResult.action} | ` +
+      `positionId=${position?.id || "N/A"} | ${quantity} ${symbol}`
     );
-    
-sendToAccount(lockedOrder.accountId, {
-  type: "LIMIT_ORDER_FILLED",
-  accountId: lockedOrder.accountId,
-  orderId: lockedOrder.id,
-  tradeId: lockedOrder.tradeId,
-  positionId: position.id,
-  symbol,
-  status: "FILLED",
-  timestamp: Date.now(),
-});
 
+  try {
+  sendToAccount(lockedOrder.accountId, {
+   type:
+  lockedOrder.status === "CANCELLED"
+    ? "LIMIT_ORDER_CANCELLED"
+    : lockedOrder.status === "FILLED"
+      ? "LIMIT_ORDER_FILLED"
+      : "LIMIT_ORDER_PARTIALLY_FILLED",
+
+    accountId: lockedOrder.accountId,
+    orderId: lockedOrder.id,
+    tradeId: lockedOrder.tradeId,
+    positionId: position?.id || null,
+    symbol,
+    status: lockedOrder.status,
+    executedQuantity: quantity,
+    filledQuantity: lockedOrder.filledQuantity,
+    remainingQuantity: Number(
+      (originalQuantity - Number(lockedOrder.filledQuantity)).toFixed(8)
+    ),
+    averagePrice: lockedOrder.averagePrice,
+    fee: lockedOrder.fee,
+    timestamp: Date.now(),
+  });
+} catch (notificationError) {
+  console.error(
+    `❌ LIMIT ORDER NOTIFICATION FAILED | orderId=${lockedOrder.id}`,
+    notificationError.message
+  );
+}
 
     return {
-      success: true,
-
-      order: lockedOrder,
-
-      fill,
-
-      position,
-
-      account,
-    };
+  success: true,
+  executedQuantity: quantity,
+  order: lockedOrder,
+  fills,
+  positionResult,
+  position: positionResult.position,
+  account,
+};
 
   } catch (error) {
     if (!transaction.finished) {
@@ -873,9 +1347,9 @@ const startLimitOrderExecution = async () => {
     return;
   }
 
-  listenerAttached = true;
-
   await loadOpenLimitOrders();
+
+  listenerAttached = true;
 
   marketEvents.on(
     "sharedMarketData",
@@ -883,10 +1357,10 @@ const startLimitOrderExecution = async () => {
       if (!marketData?.symbol) {
         return;
       }
-      
-//   console.log(
-//       `📡 LIMIT MARKET DATA | ${marketData.symbol} | bid=${marketData.bidPrice} | ask=${marketData.askPrice}`
-//     );
+
+      //   console.log(
+      //       `📡 LIMIT MARKET DATA | ${marketData.symbol} | bid=${marketData.bidPrice} | ask=${marketData.askPrice}`
+      //     );
 
       try {
         await checkOpenLimitOrders(marketData.symbol);
@@ -895,7 +1369,7 @@ const startLimitOrderExecution = async () => {
           "❌ Limit order execution error:",
           error.message
         );
-      }      
+      }
     }
   );
 
@@ -915,4 +1389,5 @@ module.exports = {
   shouldTriggerLimitOrder,
   requireLimitOrderSymbol,
   releaseLimitOrderSymbol,
+  syncLimitOrderSymbol,
 };

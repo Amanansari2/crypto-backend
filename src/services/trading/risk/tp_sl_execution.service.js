@@ -10,6 +10,20 @@ const {
 } = require("../calculations/trading_calculation.service");
 const restoredTpSlSymbols = new Set();
 const processingPositions = new Set();
+
+const hasConfiguredTpSl = (position) => {
+  const hasTp =
+    position.takeProfit !== null &&
+    position.takeProfit !== undefined &&
+    position.takeProfit !== "";
+
+  const hasSl =
+    position.stopLoss !== null &&
+    position.stopLoss !== undefined &&
+    position.stopLoss !== "";
+
+  return hasTp || hasSl;
+};
   
   // const toNumber = (value) => Number(value);
   
@@ -139,7 +153,6 @@ processingPositions.add(positionKey);
           triggerType === "TAKE_PROFIT"
             ? "TAKE_PROFIT_MARKET"
             : "STOP_MARKET",
-        executionPrice: price,
         triggerPrice:
           triggerType === "TAKE_PROFIT"
             ? takeProfit
@@ -199,52 +212,93 @@ processingPositions.add(positionKey);
   }; 
     
 
-  const restoreTpSlSymbols = async () => {
-    const positions = await TradingPosition.findAll({
-      where: {
-        status: "OPEN",
-      },
-      attributes: ["symbol"],
-    });
   
-    const symbols = [
-      ...new Set(
-        positions
-          .map((position) => position.symbol)
-          .filter(Boolean)
-          .map((symbol) => String(symbol).toUpperCase())
-      ),
-    ];
-  
-    for (const symbol of symbols) {
-      marketStream.requireSymbol(symbol, "tpSl");
-       marketStream.requireSharedData(symbol);
-        restoredTpSlSymbols.add(symbol);
-    }
-  
-    console.log(
-      `🔄 Restored TP/SL symbols: ${symbols.length}`,
-      symbols
-    ); 
-  }; 
+const registerTpSlSymbol = async (symbol) => {
+  symbol = String(symbol || "").trim().toUpperCase();
 
-  const releaseTpSlSymbolIfUnused = async (symbol) => {
-  symbol = String(symbol).toUpperCase();
-
-  // Check whether this service owns a TP/SL subscription.
-  if (!restoredTpSlSymbols.has(symbol)) {
-    return;
+  if (!symbol) {
+    throw new Error("TP/SL symbol is required");
   }
 
-  const remainingPositions = await TradingPosition.count({
+  const positions = await TradingPosition.findAll({
     where: {
       symbol,
       status: "OPEN",
     },
+    attributes: ["takeProfit", "stopLoss"],
   });
 
-  // Keep subscription while any position is still open.
-  if (remainingPositions > 0) {
+  const hasActiveTpSl = positions.some(hasConfiguredTpSl);
+
+  if (!hasActiveTpSl) {
+    return false;
+  }
+
+  if (restoredTpSlSymbols.has(symbol)) {
+    return true;
+  }
+
+  marketStream.requireSymbol(symbol, "tpSl");
+  marketStream.requireSharedData(symbol);
+
+  restoredTpSlSymbols.add(symbol);
+
+  console.log(`🎯 TP/SL symbol registered: ${symbol}`);
+
+  return true;
+};
+
+const restoreTpSlSymbols = async () => {
+  const positions = await TradingPosition.findAll({
+    where: {
+      status: "OPEN",
+    },
+    attributes: ["symbol", "takeProfit", "stopLoss"],
+  });
+
+  const symbols = [
+    ...new Set(
+      positions
+        .filter(hasConfiguredTpSl)
+        .map((position) =>
+          String(position.symbol || "")
+            .trim()
+            .toUpperCase()
+        )
+        .filter(Boolean)
+    ),
+  ];
+
+  for (const symbol of symbols) {
+    await registerTpSlSymbol(symbol);
+  }
+
+  console.log(
+    `🔄 Restored TP/SL symbols: ${symbols.length}`,
+    symbols
+  );
+};
+
+
+const releaseTpSlSymbolIfUnused = async (symbol) => {
+  symbol = String(symbol || "").trim().toUpperCase();
+
+  if (!symbol || !restoredTpSlSymbols.has(symbol)) {
+    return;
+  }
+
+  const positions = await TradingPosition.findAll({
+    where: {
+      symbol,
+      status: "OPEN",
+    },
+    attributes: ["takeProfit", "stopLoss"],
+  });
+
+  const remainingTpSlPositions =
+    positions.some(hasConfiguredTpSl);
+
+  if (remainingTpSlPositions) {
     return;
   }
 
@@ -277,6 +331,7 @@ processingPositions.add(positionKey);
   module.exports = {
     startTpSlExecution,
     restoreTpSlSymbols,
+     registerTpSlSymbol,
     handleMarkPrice,
     checkPosition,
     releaseTpSlSymbolIfUnused,

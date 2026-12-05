@@ -11,12 +11,7 @@ const limitOrderExecution = require(
 
 const sequelize = require("../../../../config/db");
 
-// const round = (value, decimals = 8) =>
-//   Number(Number(value).toFixed(decimals));
 
-// const FEE_RATE = Number(
-//   process.env.TRADING_FEE_RATE || 0.0004
-// );
 
 const {
   round,
@@ -51,11 +46,11 @@ const cancelLimitOrder = async ({ accountId, tradeId }) => {
       throw new Error("Limit order not found");
     }
 
-    if (order.status !== "OPEN") {
-      throw new Error(
-        `Cannot cancel order with status ${order.status}`
-      );
-    }
+   if (!["OPEN", "PARTIALLY_FILLED"].includes(order.status)) {
+  throw new Error(
+    `Cannot cancel order with status ${order.status}`
+  );
+}
 
     const account = await TradingAccount.findOne({
       where: { accountId },
@@ -67,34 +62,82 @@ const cancelLimitOrder = async ({ accountId, tradeId }) => {
       throw new Error("Trading account not found");
     }
 
-    const quantity = Number(order.quantity);
-    const price = Number(order.price);
-    const leverage = Number(order.leverage);
+  const originalQuantity = Number(order.quantity);
+const filledQuantity = Number(order.filledQuantity || 0);
 
-    // const reservedMargin = (quantity * price) / leverage;
-    // const reservedFee = quantity * price * FEE_RATE;
-    // const amountToRelease = reservedMargin + reservedFee;
-
-
-const reservedNotional = calculateNotional(quantity, price);
-
-const reservedMargin = calculateMargin(
-  reservedNotional,
-  leverage
+const remainingQuantity = Number(
+  (originalQuantity - filledQuantity).toFixed(8)
 );
 
-// const reservedFee = calculateFee(
-//   reservedNotional,
-//   FEE_RATE
-// );
+const price = Number(order.price);
+const leverage = Number(order.leverage);
 
-// const amountToRelease = reservedMargin + reservedFee;
-// const amountToRelease = reservedMargin;
+if (
+  !Number.isFinite(remainingQuantity) ||
+  remainingQuantity <= 0 ||
+  !Number.isFinite(price) ||
+  price <= 0 ||
+  !Number.isFinite(leverage) ||
+  leverage <= 0
+) {
+  throw new Error("Invalid remaining order quantity or margin values");
+}
 
-    const oldBalance = Number(account.balance);
-    const oldAvailableBalance = Number(account.availableBalance);
-    const oldUsedMargin = Number(account.usedMargin);
+const reservedNotional = calculateNotional(
+  remainingQuantity,
+  price
+);
 
+const reservedMargin = order.reduceOnly
+  ? 0
+  : calculateMargin(reservedNotional, leverage);
+
+// Verify original margin reservation in ledger.
+const marginTransaction = await TradingTransaction.findOne({
+  where: {
+    accountId,
+    type: "MARGIN",
+    referenceType: "ORDER",
+    referenceId: order.id,
+  },
+  transaction,
+  lock: transaction.LOCK.UPDATE,
+});
+
+if (!marginTransaction) {
+  throw new Error("Order margin reservation transaction not found");
+}
+
+const recordedMargin = Number(marginTransaction.amount);
+
+if (
+  !Number.isFinite(recordedMargin) ||
+  Math.abs(recordedMargin + reservedMargin) > 0.00000001
+) {
+  throw new Error("Order margin reservation mismatch");
+}
+
+   const oldBalance = Number(account.balance);
+const oldAvailableBalance = Number(account.availableBalance);
+const oldUsedMargin = Number(account.usedMargin);
+
+if (
+  !Number.isFinite(oldBalance) ||
+  !Number.isFinite(oldAvailableBalance) ||
+  !Number.isFinite(oldUsedMargin) ||
+  oldUsedMargin < 0
+) {
+  throw new Error("Invalid trading account balance or margin values");
+}
+
+if (
+  oldUsedMargin + 0.00000001 < reservedMargin
+) {
+  throw new Error("Account used margin does not match reservation");
+}
+
+const newUsedMargin = round(oldUsedMargin - reservedMargin);
+  
     // Mark as cancelled inside the same transaction.
     await order.update(
       { status: "CANCELLED" },
@@ -107,9 +150,7 @@ const reservedMargin = calculateMargin(
           // oldAvailableBalance + amountToRelease
          oldAvailableBalance + reservedMargin
         ),
-        usedMargin: round(
-          Math.max(0, oldUsedMargin - reservedMargin)
-        ),
+       usedMargin: newUsedMargin,
       },
       { transaction }
     );
@@ -141,16 +182,14 @@ await TradingTransaction.create(
   { transaction }
 );
     await transaction.commit();
-    const remainingOpenOrders = await TradingOrder.count({
-  where: {
-    symbol: order.symbol,
-    orderType: "LIMIT",
-    status: "OPEN",
-  },
-});
 
-if (remainingOpenOrders === 0) {
-  limitOrderExecution.releaseLimitOrderSymbol(order.symbol);
+ try {
+  await limitOrderExecution.syncLimitOrderSymbol(order.symbol);
+} catch (syncError) {
+  console.error(
+    `❌ LIMIT ORDER SUBSCRIPTION SYNC FAILED | symbol=${order.symbol}`,
+    syncError.message
+  );
 }
 
     return {

@@ -4,6 +4,7 @@ const {
   TradingAccount,
   TradingOrder,
   TradingTransaction,
+  TradingPosition,
 } = require("../../../../models/trading");
 
 const BinancePair = require(
@@ -15,6 +16,10 @@ const marketStream = require(
 );
 
 const sequelize = require("../../../../config/db");
+
+const SymbolLeverageLimit = require(
+  "../../../../models/binance/symbol_leverage_limit_model"
+);
 
 const FEE_RATE = Number(
   process.env.TRADING_FEE_RATE || 0.0004
@@ -51,13 +56,14 @@ const placeLimitOrder = async ({
   leverage = 1,
   marginMode = "ISOLATED",
   reduceOnly = false,
+  positionSide = null,
   takeProfit = null,
   stopLoss = null,
+  idempotencyKey,
 }) => {
   const transaction =
     await sequelize.transaction();
 
-  let symbolRequired = false;
 
   try {
     // --------------------------------------------------
@@ -86,7 +92,37 @@ const placeLimitOrder = async ({
         .trim()
         .toUpperCase();
 
-    reduceOnly = Boolean(reduceOnly);
+    if (typeof reduceOnly === "string") {
+      const normalizedReduceOnly = reduceOnly.trim().toLowerCase();
+
+      if (["true", "1"].includes(normalizedReduceOnly)) {
+        reduceOnly = true;
+      } else if (["false", "0", ""].includes(normalizedReduceOnly)) {
+        reduceOnly = false;
+      } else {
+        throw new Error("Invalid reduceOnly value");
+      }
+    } else if (typeof reduceOnly === "boolean") {
+      // Already a valid boolean
+    } else if (reduceOnly === 1) {
+      reduceOnly = true;
+    } else if (reduceOnly === 0 || reduceOnly == null) {
+      reduceOnly = false;
+    } else {
+      throw new Error("Invalid reduceOnly value");
+    }
+
+    idempotencyKey = String(idempotencyKey || "")
+      .trim()
+      .toLowerCase();
+
+    if (
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+        idempotencyKey
+      )
+    ) {
+      throw new Error("Valid UUID v4 idempotency key is required");
+    }
 
     // --------------------------------------------------
     // Basic validation
@@ -130,11 +166,32 @@ const placeLimitOrder = async ({
 
     if (
       !Number.isFinite(leverage) ||
-      leverage < 1 ||
-      leverage > 155
+      leverage < 1
     ) {
+      throw new Error("Invalid leverage");
+    }
+
+    const leverageLimit = await SymbolLeverageLimit.findOne({
+      where: { symbol },
+      transaction,
+    });
+
+    if (!leverageLimit) {
+      throw new Error(`Leverage configuration not found for ${symbol}`);
+    }
+
+    const maxLeverage = Number(leverageLimit.maxLeverage);
+
+    if (
+      !Number.isFinite(maxLeverage) ||
+      maxLeverage < 1
+    ) {
+      throw new Error(`Invalid leverage configuration for ${symbol}`);
+    }
+
+    if (leverage > maxLeverage) {
       throw new Error(
-        "Leverage must be between 1 and 125"
+        `Maximum leverage for ${symbol} is ${maxLeverage}x`
       );
     }
 
@@ -146,6 +203,58 @@ const placeLimitOrder = async ({
       throw new Error(
         "Margin mode must be ISOLATED or CROSS"
       );
+    }
+
+    // --------------------------------------------------
+    // Lock trading account
+    // --------------------------------------------------
+
+    const account =
+      await TradingAccount.findOne({
+        where: {
+          accountId,
+        },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+
+    if (!account) {
+      throw new Error(
+        "Trading account not found"
+      );
+    }
+
+    if (
+      String(account.currency)
+        .toUpperCase() !== "USDT"
+    ) {
+      throw new Error(
+        "Trading account currency must be USDT"
+      );
+    }
+
+    const positionMode = String(
+      account.positionMode || ""
+    ).trim().toUpperCase();
+
+    if (!["ONE_WAY", "HEDGE"].includes(positionMode)) {
+      throw new Error("Invalid account position mode");
+    }
+
+    if (positionMode === "ONE_WAY") {
+      positionSide = null;
+    }
+
+    if (positionMode === "HEDGE") {
+      positionSide = String(positionSide || "")
+        .trim()
+        .toUpperCase();
+
+      if (!["LONG", "SHORT"].includes(positionSide)) {
+        throw new Error(
+          "Hedge mode requires positionSide LONG or SHORT"
+        );
+      }
     }
 
     // --------------------------------------------------
@@ -166,70 +275,13 @@ const placeLimitOrder = async ({
       );
     }
 
-    // --------------------------------------------------
-    // Require market data
-    // --------------------------------------------------
 
-    marketStream.requireSymbol(
-      symbol,
-      "limitOrder"
-    );
 
-    symbolRequired = true;
-
-    // await marketStream.waitForMarketData(
-    //   symbol
-    // );
-
-    const marketData =
-      marketStream.getMarketData(symbol);
-
-    if (!marketData) {
-      throw new Error(
-        `Market data unavailable for ${symbol}`
-      );
-    }
-
-    const bidPrice =
-      Number(
-        marketData.bidPrice
-      );
-
-    const askPrice =
-      Number(
-        marketData.askPrice
-      );
-
-    if (
-      !Number.isFinite(bidPrice) ||
-      !Number.isFinite(askPrice)
-    ) {
-      throw new Error(
-        `Live market price unavailable for ${symbol}`
-      );
-    }
-
-    // --------------------------------------------------
-    // Validate limit price direction
-    // --------------------------------------------------
-
-    if (
-      side === "BUY" &&
-      price >= askPrice
-    ) {
-      throw new Error(
-        `BUY LIMIT price must be below current ask price (${askPrice})`
-      );
-    }
-
-    if (
-      side === "SELL" &&
-      price <= bidPrice
-    ) {
-      throw new Error(
-        `SELL LIMIT price must be above current bid price (${bidPrice})`
-      );
-    }
+if (reduceOnly && (takeProfit !== null || stopLoss !== null)) {
+  throw new Error(
+    "TP/SL cannot be attached to a reduce-only order"
+  );
+}
 
     // --------------------------------------------------
     // Validate TP / SL
@@ -263,75 +315,284 @@ const placeLimitOrder = async ({
       }
     }
 
+
+
+
     // --------------------------------------------------
     // Validate TP / SL direction
     // --------------------------------------------------
 
-    if (side === "BUY") {
-      if (
-        takeProfit != null &&
-        takeProfit <= price
-      ) {
+    const targetPositionSide =
+      positionMode === "HEDGE"
+        ? positionSide
+        : side === "BUY"
+          ? "LONG"
+          : "SHORT";
+
+    if (targetPositionSide === "LONG") {
+      if (takeProfit != null && takeProfit <= price) {
         throw new Error(
-          "BUY take profit must be above limit price"
+          "LONG take profit must be above limit price"
         );
       }
 
-      if (
-        stopLoss != null &&
-        stopLoss >= price
-      ) {
+      if (stopLoss != null && stopLoss >= price) {
         throw new Error(
-          "BUY stop loss must be below limit price"
-        );
-      }
-    }
-
-    if (side === "SELL") {
-      if (
-        takeProfit != null &&
-        takeProfit >= price
-      ) {
-        throw new Error(
-          "SELL take profit must be below limit price"
-        );
-      }
-
-      if (
-        stopLoss != null &&
-        stopLoss <= price
-      ) {
-        throw new Error(
-          "SELL stop loss must be above limit price"
+          "LONG stop loss must be below limit price"
         );
       }
     }
 
-    // --------------------------------------------------
-    // Lock trading account
-    // --------------------------------------------------
+    if (targetPositionSide === "SHORT") {
+      if (takeProfit != null && takeProfit >= price) {
+        throw new Error(
+          "SHORT take profit must be below limit price"
+        );
+      }
 
-    const account =
-      await TradingAccount.findOne({
+      if (stopLoss != null && stopLoss <= price) {
+        throw new Error(
+          "SHORT stop loss must be above limit price"
+        );
+      }
+    }
+
+    const requestFingerprint = crypto
+      .createHash("sha256")
+      .update(
+        JSON.stringify({
+          accountId,
+          symbol,
+          side,
+          quantity,
+          price,
+          leverage,
+          marginMode,
+          reduceOnly,
+          positionSide,
+          takeProfit,
+          stopLoss,
+        })
+      )
+      .digest("hex");
+
+    const existingOrder = await TradingOrder.findOne({
+      where: {
+        accountId,
+        idempotencyKey,
+      },
+      transaction,
+    });
+
+    if (existingOrder) {
+      const savedData = existingOrder.idempotencyResponse;
+
+      if (!savedData) {
+        throw new Error("Duplicate order request is already being processed");
+      }
+
+      const savedResult =
+        typeof savedData === "string"
+          ? JSON.parse(savedData)
+          : savedData;
+
+      if (savedResult.requestFingerprint !== requestFingerprint) {
+        throw new Error(
+          "Idempotency key already used with a different order request"
+        );
+      }
+
+      await transaction.rollback();
+      return savedResult.response;
+    }
+
+  // --------------------------------------------------
+// Validate existing position leverage and margin mode
+// --------------------------------------------------
+
+if (!reduceOnly) {
+  let existingPosition = null;
+
+  if (positionMode === "HEDGE") {
+    const increasesExistingPosition =
+      (side === "BUY" && positionSide === "LONG") ||
+      (side === "SELL" && positionSide === "SHORT");
+
+    if (increasesExistingPosition) {
+      const positions = await TradingPosition.findAll({
         where: {
           accountId,
+          symbol,
+          side: positionSide,
+          status: "OPEN",
         },
         transaction,
         lock: transaction.LOCK.UPDATE,
       });
 
-    if (!account) {
+      if (positions.length > 1) {
+        throw new Error(
+          `Multiple OPEN ${positionSide} positions found for ${symbol}`
+        );
+      }
+
+      existingPosition = positions[0] || null;
+    }
+  } else {
+    // ONE_WAY: reversal also uses the existing position's leverage.
+    const positions = await TradingPosition.findAll({
+      where: {
+        accountId,
+        symbol,
+        status: "OPEN",
+      },
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+
+    if (positions.length > 1) {
       throw new Error(
-        "Trading account not found"
+        `Multiple OPEN positions found for ${symbol}`
       );
     }
 
+    existingPosition = positions[0] || null;
+  }
+
+  if (existingPosition) {
+    const existingLeverage = Number(existingPosition.leverage);
+
+    const existingMarginMode = String(
+      existingPosition.marginMode || "ISOLATED"
+    ).toUpperCase();
+
+    if (leverage !== existingLeverage) {
+      throw new Error(
+        `Leverage must match existing position: ${existingLeverage}x`
+      );
+    }
+
+    if (marginMode !== existingMarginMode) {
+      throw new Error(
+        `Margin mode must match existing position: ${existingMarginMode}`
+      );
+    }
+  }
+}
+
+    // --------------------------------------------------
+    // Validate REDUCE-ONLY position and pending quantity
+    // --------------------------------------------------
+
+    if (reduceOnly) {
+      const positions = await TradingPosition.findAll({
+        where: {
+          accountId,
+          symbol,
+          status: "OPEN",
+          ...(positionMode === "HEDGE"
+            ? { side: positionSide }
+            : {}),
+        },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+
+      if (positions.length !== 1) {
+        throw new Error(
+          "Reduce-only requires exactly one matching OPEN position"
+        );
+      }
+
+      const position = positions[0];
+
+      const positionQuantity = Number(position.quantity);
+      const closeSide =
+        position.side === "LONG" ? "SELL" : "BUY";
+
+      if (
+        !Number.isFinite(positionQuantity) ||
+        positionQuantity <= 0
+      ) {
+        throw new Error("Invalid position quantity");
+      }
+
+      if (side !== closeSide) {
+        throw new Error(
+          "Reduce-only order side does not match position closing side"
+        );
+      }
+
+      const pendingOrders = await TradingOrder.findAll({
+        where: {
+          accountId,
+          symbol,
+          side,
+          reduceOnly: true,
+          status: ["OPEN", "PARTIALLY_FILLED"],
+          ...(positionMode === "HEDGE"
+            ? { positionSide }
+            : {}),
+        },
+        attributes: ["quantity", "filledQuantity"],
+        transaction,
+      });
+
+      const pendingQuantity = pendingOrders.reduce((total, order) => {
+        const orderQuantity = Number(order.quantity);
+        const filledQuantity = Number(order.filledQuantity || 0);
+
+        if (
+          !Number.isFinite(orderQuantity) ||
+          orderQuantity <= 0 ||
+          !Number.isFinite(filledQuantity) ||
+          filledQuantity < 0 ||
+          filledQuantity > orderQuantity
+        ) {
+          throw new Error("Invalid pending reduce-only order quantity");
+        }
+
+        return total + (orderQuantity - filledQuantity);
+      }, 0);
+
+      if (
+        quantity + pendingQuantity >
+        positionQuantity + 0.00000001
+      ) {
+        throw new Error(
+          "Reduce-only orders exceed available position quantity"
+        );
+      }
+    }
+
+
+
+
+    const marketData =
+      marketStream.getMarketData(symbol);
+
+    if (!marketData) {
+      throw new Error(
+        `Market data unavailable for ${symbol}`
+      );
+    }
+
+    const bidPrice =
+      Number(
+        marketData.bidPrice
+      );
+
+    const askPrice =
+      Number(
+        marketData.askPrice
+      );
+
     if (
-      String(account.currency)
-        .toUpperCase() !== "USDT"
+      !Number.isFinite(bidPrice) ||
+      !Number.isFinite(askPrice)
     ) {
       throw new Error(
-        "Trading account currency must be USDT"
+        `Live market price unavailable for ${symbol}`
       );
     }
 
@@ -350,14 +611,13 @@ const placeLimitOrder = async ({
 
     const notional = calculateNotional(quantity, price);
 
-const margin = calculateMargin(notional, leverage);
+    const margin = calculateMargin(notional, leverage);
 
-const fee = calculateFee(notional, FEE_RATE);
+    const fee = calculateFee(notional, FEE_RATE);
 
-    // const totalRequired =
-    //   margin + fee;
-
-const totalRequired = margin;
+    // Reduce-only orders close existing positions.
+    // They must not reserve additional margin.
+    const totalRequired = reduceOnly ? 0 : margin;
 
     const oldBalance =
       toNumber(account.balance);
@@ -376,6 +636,17 @@ const totalRequired = margin;
       toNumber(
         account.totalFees
       );
+
+    if (
+      !Number.isFinite(oldBalance) ||
+      !Number.isFinite(oldAvailableBalance) ||
+      !Number.isFinite(oldUsedMargin) ||
+      oldUsedMargin < 0 ||
+      !Number.isFinite(oldTotalFees) ||
+      oldTotalFees < 0
+    ) {
+      throw new Error("Invalid trading account financial data");
+    }
 
     if (
       oldAvailableBalance <
@@ -401,15 +672,13 @@ const totalRequired = margin;
       await TradingOrder.create(
         {
           tradeId,
+          idempotencyKey,
           accountId,
           symbol,
 
           side,
 
-          positionSide:
-            side === "BUY"
-              ? "LONG"
-              : "SHORT",
+          positionSide,
 
           orderType: "LIMIT",
 
@@ -451,13 +720,13 @@ const totalRequired = margin;
         availableBalance:
           round(
             oldAvailableBalance -
-              totalRequired
+            totalRequired
           ),
 
         usedMargin:
           round(
             oldUsedMargin +
-              margin
+            totalRequired
           ),
       },
       {
@@ -476,7 +745,7 @@ const totalRequired = margin;
         type: "MARGIN",
 
         amount:
-          -round(margin),
+          -round(totalRequired),
 
         balanceBefore:
           oldBalance,
@@ -490,63 +759,22 @@ const totalRequired = margin;
         referenceId:
           order.id,
 
-        description:
-          `Margin reserved for LIMIT ${side} ${quantity} ${symbol}`,
+        description: reduceOnly
+          ? `No margin reserved for reduce-only LIMIT ${side} ${quantity} ${symbol}`
+          : `Margin reserved for LIMIT ${side} ${quantity} ${symbol}`,
       },
       {
         transaction,
       }
     );
 
-    // --------------------------------------------------
-    // FEE transaction
-    // --------------------------------------------------
 
-    await TradingTransaction.create(
-      {
-        accountId,
-
-        type: "FEE",
-
-        amount:
-          -round(fee),
-
-        balanceBefore:
-          oldBalance,
-
-        balanceAfter:
-          oldBalance,
-
-        referenceType:
-          "ORDER",
-
-        referenceId:
-          order.id,
-
-        description:
-          `Estimated trading fee for LIMIT ${side} ${quantity} ${symbol}`,
-      },
-      {
-        transaction,
-      }
-    );
 
     // --------------------------------------------------
     // Commit
     // --------------------------------------------------
 
-    await transaction.commit();
-
-    const { requireLimitOrderSymbol } =
-  require("./limit_order_execution.service");
-
-requireLimitOrderSymbol(symbol);
-
-    console.log(
-      `🟡 LIMIT ORDER CREATED | ${side} ${quantity} ${symbol} @ ${price} | tradeId=${tradeId}`
-    );
-
-    return {
+    const response = {
       success: true,
 
       message:
@@ -610,7 +838,7 @@ requireLimitOrderSymbol(symbol);
           round(notional),
 
         margin:
-          round(margin),
+          round(totalRequired),
 
         fee:
           round(fee),
@@ -626,19 +854,54 @@ requireLimitOrderSymbol(symbol);
         availableBalance:
           round(
             oldAvailableBalance -
-              totalRequired
+            totalRequired
           ),
 
         usedMargin:
           round(
             oldUsedMargin +
-              margin
+            totalRequired
           ),
 
         totalFees:
           round(oldTotalFees),
       },
     };
+
+    await order.update(
+      {
+        idempotencyResponse: JSON.stringify({
+          requestFingerprint,
+          response,
+        }),
+      },
+      { transaction }
+    );
+
+    await transaction.commit();
+
+    const {
+      checkOpenLimitOrders,
+      syncLimitOrderSymbol,
+    } = require("./limit_order_execution.service");
+
+    // Sync subscription and immediately check marketable orders.
+    try {
+      await syncLimitOrderSymbol(symbol);
+      await checkOpenLimitOrders(symbol);
+    } catch (executionError) {
+      console.error(
+        `❌ LIMIT ORDER POST-COMMIT PROCESSING FAILED | orderId=${order.id}`,
+        executionError.message
+      );
+    }
+    console.log(
+      `🟡 LIMIT ORDER CREATED | ${side} ${quantity} ${symbol} @ ${price} | tradeId=${tradeId}`
+    );
+
+    return response;
+
+
   } catch (error) {
     if (!transaction.finished) {
       await transaction.rollback();

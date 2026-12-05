@@ -6,9 +6,11 @@ const {
     TradingPosition,
     TradingTransaction,
   } = require("../../../../models/trading");
+ 
   const {
-    closeTrade,
-  } = require("../../positions/trade_close.service");
+  registerTpSlSymbol,
+  releaseTpSlSymbolIfUnused,
+} = require("../../risk/tp_sl_execution.service");
 
   const {
   applyPositionFill,
@@ -983,14 +985,24 @@ await order.update(
       // ----------------------------------------------
   
       await transaction.commit();
-     try {
-  marketStream.requireSharedData(symbol);
+
+      // ----------------------------------------------
+// Synchronize TP/SL monitoring after commit
+// ----------------------------------------------
+
+try {
+  if (position.status === "OPEN") {
+    await registerTpSlSymbol(symbol);
+  } else {
+    await releaseTpSlSymbolIfUnused(symbol);
+  }
 } catch (error) {
   console.error(
-    `⚠️ Shared market data subscription failed for ${symbol}:`,
+    `⚠️ TP/SL subscription synchronization failed for ${symbol}:`,
     error.message
   );
 }
+   
       console.log(
         `📈 POSITION OPEN | ${symbol} | tradeId=${newTradeId}`
       );

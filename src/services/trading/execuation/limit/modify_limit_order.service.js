@@ -1,17 +1,15 @@
-
 const {
   TradingAccount,
   TradingOrder,
   TradingTransaction,
 } = require("../../../../models/trading");
 
+
 const BinancePair = require(
   "../../../../models/binance/binance_pair_model"
 );
 
-const marketStream = require(
-  "../../../../websocket/binance_market_stream.service"
-);
+
 
 const sequelize = require("../../../../config/db");
 
@@ -20,23 +18,18 @@ const {
   round,
   calculateNotional,
   calculateMargin,
-  calculateFee,
 } = require("../../calculations/trading_calculation.service");
 
-// const round = (value, decimals = 8) =>
-//   Number(Number(value).toFixed(decimals));
 
-const FEE_RATE = Number(
-  process.env.TRADING_FEE_RATE || 0.0004
-);
+
 
 const modifyLimitOrder = async ({
   accountId,
   tradeId,
   price,
   quantity,
-  takeProfit = null,
-  stopLoss = null,
+  takeProfit,
+  stopLoss,
 }) => {
   const transaction = await sequelize.transaction();
 
@@ -72,17 +65,19 @@ const modifyLimitOrder = async ({
       throw new Error("Limit order not found");
     }
 
-    if (order.status !== "OPEN") {
-      throw new Error(
-        `Cannot modify order with status ${order.status}`
-      );
-    }
-
+    if (!["OPEN", "PARTIALLY_FILLED"].includes(order.status)) {
+  throw new Error(
+    `Cannot modify order with status ${order.status}`
+  );
+}
     const account = await TradingAccount.findOne({
-      where: { accountId },
-      transaction,
-      lock: transaction.LOCK.UPDATE,
-    });
+  where: {
+    accountId,
+    status: "ACTIVE",
+  },
+  transaction,
+  lock: transaction.LOCK.UPDATE,
+});
 
     if (!account) {
       throw new Error("Trading account not found");
@@ -101,145 +96,173 @@ const modifyLimitOrder = async ({
 
     const symbol = String(order.symbol).toUpperCase();
 
-    marketStream.requireSymbol(symbol, "limitOrder");
-
-    const marketData = marketStream.getMarketData(symbol);
-
-    if (!marketData) {
-      throw new Error(
-        `Market data unavailable for ${symbol}`
-      );
-    }
-
-    const bidPrice = Number(marketData.bidPrice);
-    const askPrice = Number(marketData.askPrice);
-
-    if (
-      !Number.isFinite(bidPrice) ||
-      !Number.isFinite(askPrice)
-    ) {
-      throw new Error("Live market price unavailable");
-    }
-
-    if (order.side === "BUY" && price >= askPrice) {
-      throw new Error(
-        `BUY LIMIT price must be below current ask price (${askPrice})`
-      );
-    }
-
-    if (order.side === "SELL" && price <= bidPrice) {
-      throw new Error(
-        `SELL LIMIT price must be above current bid price (${bidPrice})`
-      );
-    }
-
-    // Validate optional TP and SL.
-    if (takeProfit !== null) {
-      takeProfit = Number(takeProfit);
-
-      if (!Number.isFinite(takeProfit) || takeProfit <= 0) {
-        throw new Error("Invalid take profit price");
-      }
-    }
-
-    if (stopLoss !== null) {
-      stopLoss = Number(stopLoss);
-
-      if (!Number.isFinite(stopLoss) || stopLoss <= 0) {
-        throw new Error("Invalid stop loss price");
-      }
-    }
-
-    // Match the existing limit-order placement rules.
-    if (order.side === "BUY") {
-      if (takeProfit !== null && takeProfit <= price) {
-        throw new Error(
-          "BUY take profit must be above limit price"
-        );
-      }
-
-      if (stopLoss !== null && stopLoss >= price) {
-        throw new Error(
-          "BUY stop loss must be below limit price"
-        );
-      }
-    }
-
-    if (order.side === "SELL") {
-      if (takeProfit !== null && takeProfit >= price) {
-        throw new Error(
-          "SELL take profit must be below limit price"
-        );
-      }
-
-      if (stopLoss !== null && stopLoss <= price) {
-        throw new Error(
-          "SELL stop loss must be above limit price"
-        );
-      }
-    }
-
-    const leverage = Number(order.leverage);
-    const oldQuantity = Number(order.quantity);
-    const oldPrice = Number(order.price);
-
-    if (!Number.isFinite(leverage) || leverage <= 0) {
-      throw new Error("Invalid order leverage");
-    }
-
-    // const oldMargin = (oldQuantity * oldPrice) / leverage;
-    // const oldFee = oldQuantity * oldPrice * FEE_RATE;
-
-    // const newMargin = (quantity * price) / leverage;
-    // const newFee = quantity * price * FEE_RATE;
+ 
 
 
-//     const oldNotional = calculateNotional(oldQuantity, oldPrice);
-// const oldMargin = calculateMargin(oldNotional, leverage);
-// const oldFee = calculateFee(oldNotional, FEE_RATE);
+    // Preserve existing TP/SL when fields are omitted.
+// Explicit null clears the corresponding value.
+let effectiveTakeProfit =
+  takeProfit === undefined
+    ? order.takeProfit
+    : takeProfit;
 
-// const newNotional = calculateNotional(quantity, price);
-// const newMargin = calculateMargin(newNotional, leverage);
-// const newFee = calculateFee(newNotional, FEE_RATE);
+let effectiveStopLoss =
+  stopLoss === undefined
+    ? order.stopLoss
+    : stopLoss;
 
-//     const marginDifference = newMargin - oldMargin;
-//     const feeDifference = newFee - oldFee;
-//     const totalDifference = marginDifference + feeDifference;
+if (effectiveTakeProfit !== null && effectiveTakeProfit !== undefined) {
+  effectiveTakeProfit = Number(effectiveTakeProfit);
 
-//     const availableBalance = Number(account.availableBalance);
-//     const usedMargin = Number(account.usedMargin);
+  if (
+    !Number.isFinite(effectiveTakeProfit) ||
+    effectiveTakeProfit <= 0
+  ) {
+    throw new Error("Invalid take profit price");
+  }
+} else {
+  effectiveTakeProfit = null;
+}
 
+if (effectiveStopLoss !== null && effectiveStopLoss !== undefined) {
+  effectiveStopLoss = Number(effectiveStopLoss);
 
-const oldNotional = calculateNotional(oldQuantity, oldPrice);
-const oldMargin = calculateMargin(oldNotional, leverage);
-const oldFee = calculateFee(oldNotional, FEE_RATE);
+  if (
+    !Number.isFinite(effectiveStopLoss) ||
+    effectiveStopLoss <= 0
+  ) {
+    throw new Error("Invalid stop loss price");
+  }
+} else {
+  effectiveStopLoss = null;
+}
 
-const newNotional = calculateNotional(quantity, price);
-const newMargin = calculateMargin(newNotional, leverage);
-const newFee = calculateFee(newNotional, FEE_RATE);
+// Match existing LIMIT order placement rules.
+if (order.side === "BUY") {
+  if (
+    effectiveTakeProfit !== null &&
+    effectiveTakeProfit <= price
+  ) {
+    throw new Error("BUY take profit must be above limit price");
+  }
 
-const marginDifference = newMargin - oldMargin;
+  if (
+    effectiveStopLoss !== null &&
+    effectiveStopLoss >= price
+  ) {
+    throw new Error("BUY stop loss must be below limit price");
+  }
+} else if (order.side === "SELL") {
+  if (
+    effectiveTakeProfit !== null &&
+    effectiveTakeProfit >= price
+  ) {
+    throw new Error("SELL take profit must be below limit price");
+  }
+
+  if (
+    effectiveStopLoss !== null &&
+    effectiveStopLoss <= price
+  ) {
+    throw new Error("SELL stop loss must be above limit price");
+  }
+} else {
+  throw new Error("Invalid limit order side");
+}
+
+   const leverage = Number(order.leverage);
+const oldQuantity = Number(order.quantity);
+const oldPrice = Number(order.price);
+const filledQuantity = Number(order.filledQuantity || 0);
+
+if (
+  !Number.isFinite(leverage) ||
+  leverage < 1 ||
+  !Number.isFinite(oldQuantity) ||
+  oldQuantity <= 0 ||
+  !Number.isFinite(oldPrice) ||
+  oldPrice <= 0 ||
+  !Number.isFinite(filledQuantity) ||
+  filledQuantity < 0 ||
+  filledQuantity >= oldQuantity ||
+  quantity <= filledQuantity
+) {
+  throw new Error("Invalid LIMIT order modification values");
+}
+
+const oldRemainingQuantity = Number(
+  (oldQuantity - filledQuantity).toFixed(8)
+);
+
+const newRemainingQuantity = Number(
+  (quantity - filledQuantity).toFixed(8)
+);
+
+if (
+  !Number.isFinite(oldRemainingQuantity) ||
+  oldRemainingQuantity <= 0 ||
+  !Number.isFinite(newRemainingQuantity) ||
+  newRemainingQuantity <= 0
+) {
+  throw new Error("Invalid remaining order quantity");
+}
+
+const isReduceOnly = Boolean(order.reduceOnly);
+
+const oldMargin = isReduceOnly
+  ? 0
+  : calculateMargin(
+      calculateNotional(oldRemainingQuantity, oldPrice),
+      leverage
+    );
+
+const newMargin = isReduceOnly
+  ? 0
+  : calculateMargin(
+      calculateNotional(newRemainingQuantity, price),
+      leverage
+    );
+
+if (
+  !Number.isFinite(oldMargin) ||
+  oldMargin < 0 ||
+  !Number.isFinite(newMargin) ||
+  newMargin < 0
+) {
+  throw new Error("Invalid order margin calculation");
+}
+
+const marginDifference = round(newMargin - oldMargin);
 
 const availableBalance = Number(account.availableBalance);
 const usedMargin = Number(account.usedMargin);
 
-    // if (
-    //   totalDifference > 0 &&
-    //   availableBalance < totalDifference
-    // ) {
-    //   throw new Error("Insufficient available balance");
-    // }
+if (
+  !Number.isFinite(availableBalance) ||
+  !Number.isFinite(usedMargin) ||
+  usedMargin < 0
+) {
+  throw new Error("Invalid trading account margin values");
+}
+
 if (
   marginDifference > 0 &&
-  availableBalance < marginDifference
+  marginDifference > availableBalance
 ) {
   throw new Error("Insufficient available balance");
 }
-    console.log("MODIFY ORDER DEBUG:", {
-  accountId,
-  orderId: order.id,
-  tradeId: order.tradeId,
-});
+
+const newAvailableBalance = round(
+  availableBalance - marginDifference
+);
+
+const newUsedMargin = round(
+  usedMargin + marginDifference
+);
+
+if (newUsedMargin < 0) {
+  throw new Error("Invalid used margin adjustment");
+}
 
     const marginTransaction = await TradingTransaction.findOne({
       where: {
@@ -252,112 +275,110 @@ if (
       lock: transaction.LOCK.UPDATE,
     });
 
-    const feeTransaction = await TradingTransaction.findOne({
-      where: {
-        accountId,
-        type: "FEE",
-        referenceType: "ORDER",
-        referenceId: order.id,
-      },
-      transaction,
-      lock: transaction.LOCK.UPDATE,
-    });
+  if (!marginTransaction) {
+  throw new Error(
+    "Order margin reservation transaction not found"
+  );
+}
 
-    if (!marginTransaction || !feeTransaction) {
-      throw new Error("Order reservation transactions not found");
-    }
+const previousMarginAmount = Number(marginTransaction.amount);
 
-    // await account.update(
-    //   {
-    //     availableBalance: round(
-    //       availableBalance - totalDifference
-    //     ),
-    //     usedMargin: round(
-    //       Math.max(0, usedMargin + marginDifference)
-    //     ),
-    //   },
-    //   { transaction }
-    // );
+if (!Number.isFinite(previousMarginAmount)) {
+  throw new Error("Invalid existing margin reservation");
+}
 
-    await account.update(
+if (
+  Math.abs(previousMarginAmount + oldMargin) > 0.00000001
+) {
+  throw new Error(
+    `Order margin reservation mismatch | DB=${previousMarginAmount} Expected=${-oldMargin}`
+  );
+}
+
+await account.update(
   {
-    availableBalance: round(
-      availableBalance - marginDifference
-    ),
-    usedMargin: round(
-      Math.max(0, usedMargin + marginDifference)
-    ),
+    availableBalance: newAvailableBalance,
+    usedMargin: newUsedMargin,
   },
   { transaction }
 );
 
-    await marginTransaction.update(
-      {
-        amount: round(-newMargin),
-        description:
-          `Margin reserved for modified LIMIT ${order.side} ${quantity} ${symbol}`,
-      },
-      { transaction }
-    );
-
-    // await feeTransaction.update(
-    //   {
-    //     amount: round(-newFee),
-    //     description:
-    //       `Fee reserved for modified LIMIT ${order.side} ${quantity} ${symbol}`,
-    //   },
-    //   { transaction }
-    // );
-
-    await feeTransaction.update(
+await marginTransaction.update(
   {
-    amount: round(-newFee),
+    amount: round(-newMargin),
     description:
-      `Estimated trading fee for modified LIMIT ${order.side} ${quantity} ${symbol}`,
+      `Margin reservation adjusted for modified LIMIT ${order.side} ${quantity} ${symbol}`,
+  },
+  { transaction }
+);
+  
+
+  await order.update(
+  {
+    price: round(price),
+    quantity: round(quantity),
+    takeProfit:
+      effectiveTakeProfit === null
+        ? null
+        : round(effectiveTakeProfit),
+    stopLoss:
+      effectiveStopLoss === null
+        ? null
+        : round(effectiveStopLoss),
   },
   { transaction }
 );
 
-    await order.update(
-      {
-        price: round(price),
-        quantity: round(quantity),
-        takeProfit:
-          takeProfit === null ? null : round(takeProfit),
-        stopLoss:
-          stopLoss === null ? null : round(stopLoss),
-      },
-      { transaction }
-    );
+   
+await transaction.commit();
 
-    await transaction.commit();
+// Trigger limit-order execution after the modification is committed.
+try {
+  const {
+    checkOpenLimitOrders,
+  } = require("./limit_order_execution.service");
 
-    return {
-      success: true,
-      message: "Limit order modified successfully",
-      order: {
-        id: order.id,
-        tradeId: order.tradeId,
-        accountId: order.accountId,
-        symbol: order.symbol,
-        side: order.side,
-        price: round(price),
-        quantity: round(quantity),
-        takeProfit:
-          takeProfit === null ? null : round(takeProfit),
-        stopLoss:
-          stopLoss === null ? null : round(stopLoss),
-        status: order.status,
-      },
-      reservation: {
-        previousMargin: round(oldMargin),
-        newMargin: round(newMargin),
-        previousFee: round(oldFee),
-        newFee: round(newFee),
-        // availableBalanceAdjustment: round(-totalDifference),
-availableBalanceAdjustment: round(-marginDifference),
-      },
-    };
+  await checkOpenLimitOrders(symbol);
+} catch (executionError) {
+  console.error(
+    `[LIMIT MODIFY] Immediate execution check failed for ${symbol}:`,
+    executionError
+  );
+}
+
+// Fetch the latest order state because execution may have filled it.
+const updatedOrder = await TradingOrder.findOne({
+  where: {
+    id: order.id,
+    accountId,
+  },
+});
+
+return {
+  success: true,
+  message: "Limit order modified successfully",
+  order: {
+    id: updatedOrder.id,
+    tradeId: updatedOrder.tradeId,
+    accountId: updatedOrder.accountId,
+    symbol: updatedOrder.symbol,
+    side: updatedOrder.side,
+    price: Number(updatedOrder.price),
+    quantity: Number(updatedOrder.quantity),
+    filledQuantity: Number(updatedOrder.filledQuantity || 0),
+    averagePrice: updatedOrder.averagePrice
+      ? Number(updatedOrder.averagePrice)
+      : null,
+    takeProfit: updatedOrder.takeProfit,
+    stopLoss: updatedOrder.stopLoss,
+    status: updatedOrder.status,
+  },
+  reservation: {
+    newMargin: round(newMargin),
+    availableBalanceAdjustment: round(-marginDifference),
+  },
+};
+
   } catch (error) {
     if (!transaction.finished) {
       await transaction.rollback();
