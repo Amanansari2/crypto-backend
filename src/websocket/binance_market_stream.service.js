@@ -1090,16 +1090,28 @@ if (connection.type === "kline") {
   }
 }); 
 
-// ws.on("pong", (data) => {
-//   if (connection.type === "bookTicker") {
-//     console.log(
-//       `📤 BOOKTICKER PONG RECEIVED | ${connection.id}`,
-//       data.toString("hex")
-//     );
-//   }
-// });
+ws.on("pong", (data) => {
+  if (connection.type === "bookTicker") {
+    console.log(
+      `📤 BOOKTICKER PONG RECEIVED | ${connection.id}`,
+      data.toString("hex")
+    );
+  }
+});
 
   ws.on("close", (code, reason) => {
+     console.error("🔴 WEBSOCKET CLOSED:", {
+    type: connection.type,
+    id: connection.id,
+    code,
+    reason: reason?.toString(),
+    readyState: connection.socket?.readyState,
+    symbols: [...connection.symbols],
+    subscribedSymbols: [...connection.subscribedSymbols],
+    reconnectAttempts: connection.reconnectAttempts,
+    timestamp: new Date().toISOString(),
+  });
+
     connection.socket = null;
 
     connection.subscribedSymbols.clear();
@@ -1314,6 +1326,10 @@ const requireSymbol = (
     normalizedReason
   ]++;
 
+  if (normalizedReason === "position") {
+  requireSharedData(normalizedSymbol);
+}
+
   // If this is the first requirement,
   // actually connect the symbol.
   if (
@@ -1380,6 +1396,10 @@ const releaseSymbol = (
   requirement[
     normalizedReason
   ]--;
+
+  if (normalizedReason === "position") {
+  releaseSharedData(normalizedSymbol);
+}
 
   const total =
     getTotalRequirement(
@@ -1765,95 +1785,64 @@ const isPriceFresh = (
 };
 
 
-const waitForMarketData = (
-    symbol,
-    timeout = 5000
-  ) => {
-    const normalizedSymbol =
-      normalizeSymbol(symbol);
-  
-    if (!normalizedSymbol) {
-      return Promise.reject(
-        new Error("Invalid symbol")
-      );
-    }
-   
-    const existing =
-      getMarketData(normalizedSymbol);
+const waitForMarketData = (symbol, timeout = 5000) => {
+  const normalizedSymbol = normalizeSymbol(symbol);
 
-      console.log("🔎 WAIT MARKET DATA:", {
-        symbol: normalizedSymbol,
-        existing,
-        fresh: isPriceFresh(normalizedSymbol),
-      });
-  
-    if (
-      existing?.bidPrice != null &&
-      existing?.askPrice != null &&
-      existing?.markPrice != null && 
-      isPriceFresh(normalizedSymbol)
+  if (!normalizedSymbol) {
+    return Promise.reject(new Error("Invalid symbol"));
+  }
 
-    ) {
-      return Promise.resolve(existing);
-    }
-  
-    return new Promise((resolve, reject) => {
-      let timer;
-  
-      const onMarketData = (data) => {
-        console.log("📥 MARKET DATA EVENT:", {
-            requested: normalizedSymbol,
-            received: data?.symbol,
-            bid: data?.bidPrice,
-            ask: data?.askPrice,
-            mark: data?.markPrice,
-            updatedAt: data?.updatedAt,
-            age: data?.updatedAt
-              ? Date.now() - data.updatedAt
-              : null,
-          });
-        if (
-          data?.symbol !== normalizedSymbol
-        ) {
-          return;
-        }
-  
-        if (
-          data.bidPrice == null ||
-          data.askPrice == null ||
-          data.markPrice == null
-        ) {
-          return;
-        }
-  
-        cleanup();
-        resolve(data);
-      };
-  
-      const cleanup = () => {
-        clearTimeout(timer);
-        marketEvents.removeListener(
-          "marketData",
-          onMarketData
-        );
-      };
-  
-      timer = setTimeout(() => {
-        cleanup();
-  
-        reject(
-          new Error(
-            `Live market data timeout for ${normalizedSymbol}`
-          )
-        );
-      }, timeout);
-  
-      marketEvents.on(
-        "marketData",
+  const isUsable = (data) =>
+    data?.symbol === normalizedSymbol &&
+    Number(data.bidPrice) > 0 &&
+    Number(data.askPrice) > 0 &&
+    Number(data.markPrice) > 0 &&
+    data.updatedAt != null &&
+    Date.now() - data.updatedAt <= STALE_PRICE_THRESHOLD;
+
+  const existing = getSharedMarketData(normalizedSymbol);
+
+  if (isUsable(existing)) {
+    return Promise.resolve(existing);
+  }
+
+  return new Promise((resolve, reject) => {
+    let timer;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      marketEvents.removeListener(
+        "sharedMarketData",
         onMarketData
       );
-    });
-  };
+    };
+
+    const onMarketData = (data) => {
+      if (!isUsable(data)) return;
+
+      cleanup();
+      resolve(data);
+    };
+
+    timer = setTimeout(() => {
+      cleanup();
+      reject(
+        new Error(
+          `Live market data timeout for ${normalizedSymbol}`
+        )
+      );
+    }, timeout);
+
+    marketEvents.on("sharedMarketData", onMarketData);
+
+    const latest = getSharedMarketData(normalizedSymbol);
+
+    if (isUsable(latest)) {
+      cleanup();
+      resolve(latest);
+    }
+  });
+};
 
 // ==================================================
 // ALL MARKET DATA

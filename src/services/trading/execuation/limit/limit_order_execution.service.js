@@ -988,9 +988,12 @@ if (Math.abs(totalSegmentQuantity - quantity) > 0.00000001) {
       netMarginChange - reservedMargin
     );
 
-    if (oldAvailableBalance < additionalMarginRequired) {
-      throw new Error("Insufficient available balance for margin adjustment");
-    }
+   if (
+  additionalMarginRequired > 0 &&
+  oldAvailableBalance < additionalMarginRequired
+) {
+  throw new Error("Insufficient available balance for margin adjustment");
+}
 
     const newBalance = oldBalance + realizedPnl;
 

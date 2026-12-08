@@ -55,6 +55,12 @@ const Register = require(
   "../../models/auth/register.model"
 );
 
+const TradingIdempotency = require(
+  "../../models/trading/trading_idempotency_model"
+);
+
+const sequelize = require("../../config/db");
+
 
 const getAuthenticatedTradingUid = async (userId) => {
   const user = await Register.findByPk(userId, {
@@ -68,6 +74,67 @@ const getAuthenticatedTradingUid = async (userId) => {
   return user.trading_uid;
 };
 
+
+
+const getMarketOrderIdempotencyStatus = async (req, res) => {
+  try {
+    const accountId = await getAuthenticatedTradingUid(req.auth.userId);
+    if (!accountId) {
+  return res.status(403).json({
+    success: false,
+    message: "Trading account not found for this user",
+  });
+}
+    const idempotencyKey = String(req.params.idempotencyKey || "")
+      .trim()
+      .toLowerCase();
+
+    if (
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+        idempotencyKey
+      )
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid idempotency key",
+      });
+    }
+
+    const record = await TradingIdempotency.findOne({
+      where: {
+        accountId,
+        idempotencyKey,
+      },
+    });
+
+    if (!record) {
+      return res.status(200).json({
+        success: true,
+        status: "NOT_FOUND",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      status: record.status,
+      response:
+        record.status === "COMPLETED" && record.response
+          ? JSON.parse(record.response)
+          : null,
+      message:
+        record.status === "FAILED"
+          ? record.errorMessage
+          : null,
+    });
+  } catch (error) {
+    console.error("Market order idempotency status error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to check market order status",
+    });
+  }
+};
 
 
 
@@ -108,11 +175,11 @@ const result = await tradingEngine.placeMarketOrder({
 
   // Idempotency key reused with a different request
   if (
-    error.message ===
-    "Idempotency key already used with a different order request"
-  ) {
-    statusCode = 409;
-  }
+  error.message === "Idempotency key already used with a different order request" ||
+  error.message === "This market order request is already being processed"
+) {
+  statusCode = 409;
+}
 
   // Database / Sequelize errors
   else if (
@@ -307,35 +374,6 @@ const closePosition = async (req, res) => {
 //----------Limit Order Controller------------------->>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
 
 
-// const placeLimitOrderController = async (req, res) => {
-//   try {
-//     const result =
-//       await placeLimitOrder({
-//         accountId: req.body.accountId,
-//         symbol: req.body.symbol,
-//         side: req.body.side,
-//         quantity: req.body.quantity,
-//         price: req.body.price,
-//         leverage: req.body.leverage,
-//         marginMode: req.body.marginMode,
-//         reduceOnly: req.body.reduceOnly,
-//         takeProfit: req.body.takeProfit,
-//         stopLoss: req.body.stopLoss,
-//       });
-
-//     return res.status(201).json(result);
-//   } catch (error) {
-//     console.error(
-//       "❌ Place limit order error:",
-//       error.message
-//     );
-
-//     return res.status(400).json({
-//       success: false,
-//       message: error.message,
-//     });
-//   }
-// };
 
 const placeLimitOrderController = async (req, res) => {
   try {
@@ -357,8 +395,10 @@ const placeLimitOrderController = async (req, res) => {
       leverage: req.body.leverage,
       marginMode: req.body.marginMode,
       reduceOnly: req.body.reduceOnly,
+       positionSide: req.body.positionSide ?? null,
       takeProfit: req.body.takeProfit,
       stopLoss: req.body.stopLoss,
+       idempotencyKey: req.get("Idempotency-Key") ?? req.body.idempotencyKey,
     });
 
     return res.status(201).json(result);
@@ -417,6 +457,272 @@ const getOpenLimitOrders = async (req, res) => {
     return res.status(400).json({
       success: false,
       message: error.message,
+    });
+  }
+};
+
+
+const getPositionMode = async (req, res) => {
+  try {
+    const authenticatedAccountId =
+      await getAuthenticatedTradingUid(req.auth.userId);
+
+    if (!authenticatedAccountId) {
+      return res.status(403).json({
+        success: false,
+        message: "Trading account not found for this user",
+      });
+    }
+
+    const { accountId } = req.params;
+
+    if (accountId !== authenticatedAccountId) {
+      return res.status(403).json({
+        success: false,
+        message: "You are not authorized to access this account",
+      });
+    }
+
+    const account = await TradingAccount.findOne({
+      where: {
+        accountId: authenticatedAccountId,
+      },
+      attributes: ["accountId", "positionMode"],
+    });
+
+    if (!account) {
+      return res.status(404).json({
+        success: false,
+        message: "Trading account not found",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      positionMode: String(account.positionMode || "ONE_WAY").toUpperCase(),
+    });
+  } catch (error) {
+    console.error("Get position mode error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to fetch position mode",
+    });
+  }
+};
+
+
+const checkPositionModeEligibility = async (req, res) => {
+  try {
+    const authenticatedAccountId =
+      await getAuthenticatedTradingUid(req.auth.userId);
+
+    if (!authenticatedAccountId) {
+      return res.status(403).json({
+        success: false,
+        message: "Trading account not found for this user",
+      });
+    }
+
+    const { accountId } = req.params;
+
+    if (accountId !== authenticatedAccountId) {
+      return res.status(403).json({
+        success: false,
+        message: "You are not authorized to access this account",
+      });
+    }
+
+    const [openPositionsCount, openOrdersCount] = await Promise.all([
+      TradingPosition.count({
+        where: {
+          accountId: authenticatedAccountId,
+          status: "OPEN",
+        },
+      }),
+
+      TradingOrder.count({
+        where: {
+          accountId: authenticatedAccountId,
+          status: ["NEW", "OPEN", "PARTIALLY_FILLED"],
+        },
+      }),
+    ]);
+
+    const canChangePositionMode =
+      openPositionsCount === 0 && openOrdersCount === 0;
+
+    return res.status(200).json({
+      success: true,
+      canChangePositionMode,
+      data: {
+        openPositionsCount,
+        openOrdersCount,
+        hasOpenPositions: openPositionsCount > 0,
+        hasOpenOrders: openOrdersCount > 0,
+      },
+      message: canChangePositionMode
+        ? "Position mode can be changed"
+        : "Close all open positions and orders before changing position mode",
+    });
+
+  } catch (error) {
+    console.error("Position mode eligibility error:", error);
+
+    return res.status(500).json({
+      success: false,
+      canChangePositionMode: false,
+      message: "Unable to verify position mode eligibility",
+    });
+  }
+};
+
+
+const updatePositionMode = async (req, res) => {
+  const transaction = await sequelize.transaction();
+
+  try {
+    const authenticatedAccountId =
+      await getAuthenticatedTradingUid(req.auth.userId);
+
+    if (!authenticatedAccountId) {
+      await transaction.rollback();
+
+      return res.status(403).json({
+        success: false,
+        message: "Trading account not found for this user",
+      });
+    }
+
+    const { accountId } = req.params;
+
+    if (accountId !== authenticatedAccountId) {
+      await transaction.rollback();
+
+      return res.status(403).json({
+        success: false,
+        message: "You are not authorized to access this account",
+      });
+    }
+
+    const positionMode = String(
+      req.body.positionMode || ""
+    ).trim().toUpperCase();
+
+    if (!["HEDGE", "ONE_WAY"].includes(positionMode)) {
+      await transaction.rollback();
+
+      return res.status(400).json({
+        success: false,
+        message: "Position mode must be HEDGE or ONE_WAY",
+      });
+    }
+
+    // Lock account row to serialize mode changes with
+    // market orders that use the same account lock.
+    const account = await TradingAccount.findOne({
+      where: {
+        accountId: authenticatedAccountId,
+      },
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+
+    if (!account) {
+      await transaction.rollback();
+
+      return res.status(404).json({
+        success: false,
+        message: "Trading account not found",
+      });
+    }
+
+    if (account.status !== "ACTIVE") {
+      await transaction.rollback();
+
+      return res.status(400).json({
+        success: false,
+        message: "Trading account is not active",
+      });
+    }
+
+    const currentMode = String(
+      account.positionMode || "ONE_WAY"
+    ).toUpperCase();
+
+    if (currentMode === positionMode) {
+      await transaction.commit();
+
+      return res.status(200).json({
+        success: true,
+        changed: false,
+        positionMode: currentMode,
+        message: "Position mode is already selected",
+      });
+    }
+
+    const [openPositionsCount, openOrdersCount] =
+      await Promise.all([
+        TradingPosition.count({
+          where: {
+            accountId: authenticatedAccountId,
+            status: "OPEN",
+          },
+          transaction,
+        }),
+
+        TradingOrder.count({
+          where: {
+            accountId: authenticatedAccountId,
+            status: ["NEW", "OPEN", "PARTIALLY_FILLED"],
+          },
+          transaction,
+        }),
+      ]);
+
+    if (openPositionsCount > 0 || openOrdersCount > 0) {
+      await transaction.rollback();
+
+      return res.status(409).json({
+        success: false,
+        changed: false,
+        canChangePositionMode: false,
+        data: {
+          openPositionsCount,
+          openOrdersCount,
+        },
+        message:
+          "Close all open positions and orders before changing position mode",
+      });
+    }
+
+    await account.update(
+      {
+        positionMode,
+      },
+      {
+        transaction,
+      }
+    );
+
+    await transaction.commit();
+
+    return res.status(200).json({
+      success: true,
+      changed: true,
+      positionMode,
+      message: `Position mode changed to ${positionMode}`,
+    });
+  } catch (error) {
+    if (!transaction.finished) {
+      await transaction.rollback();
+    }
+
+    console.error("Update position mode error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to update position mode",
     });
   }
 };
@@ -922,6 +1228,8 @@ const getPositionHistory = async (req, res) => {
 
 
 module.exports = {
+  getPositionMode,
+  getMarketOrderIdempotencyStatus,
   placeMarketOrder,
   updateTpSl,
   getTradingAccount,
@@ -934,6 +1242,8 @@ module.exports = {
   getOrderHistory,
   getTradingHistory,
   getPositionHistory,
+  checkPositionModeEligibility,
+  updatePositionMode
 };
 
 

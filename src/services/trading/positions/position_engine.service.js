@@ -535,14 +535,14 @@ validatePositionTpSl({
   );
 
   const remainingQuantity = round(
-    oldQuantity - closingQuantity
+    oldQuantity - closingQuantity 
   );
 
   const releasedMargin = calculateReleasedMargin({
     oldMargin,
     closeQuantity: closingQuantity,
-    oldQuantity,
-  });
+    oldQuantity, 
+  }); 
 
   const realizedPnl = calculateRealizedPnl({
     side: position.side,
@@ -756,7 +756,9 @@ const reverseHedgePosition = async ({
   // Normalize inputs.
   accountId = String(accountId || "").trim();
   symbol = String(symbol || "").trim().toUpperCase();
-  positionSide = String(positionSide || "").trim().toUpperCase();
+positionSide = positionSide
+  ? String(positionSide).trim().toUpperCase()
+  : null;
 
   price = toNumber(price);
   markPrice = markPrice == null ? price : toNumber(markPrice);
@@ -788,9 +790,12 @@ stopLoss = normalizeOptionalPrice(stopLoss);
     throw new Error("Account ID and symbol are required");
   }
 
-  if (!["LONG", "SHORT"].includes(positionSide)) {
-    throw new Error("positionSide must be LONG or SHORT");
-  }
+ if (
+  positionSide != null &&
+  !["LONG", "SHORT"].includes(positionSide)
+) {
+  throw new Error("positionSide must be LONG or SHORT");
+}
 
   if (!Number.isFinite(price) || price <= 0) {
     throw new Error("Invalid execution price");
@@ -816,9 +821,9 @@ stopLoss = normalizeOptionalPrice(stopLoss);
     account.positionMode || "ONE_WAY"
   ).toUpperCase();
 
-  if (positionMode !== "HEDGE") {
-    throw new Error("Explicit reverse is only available in HEDGE mode");
-  }
+ if (!["HEDGE", "ONE_WAY"].includes(positionMode)) {
+  throw new Error(`Invalid position mode: ${positionMode}`);
+}
 
   // Lock all OPEN positions for this account and symbol.
   const positions = await TradingPosition.findAll({
@@ -832,11 +837,20 @@ stopLoss = normalizeOptionalPrice(stopLoss);
     lock: transaction.LOCK.UPDATE,
   });
 
+  let selectedPosition;
+let oppositePosition = null;
+let oppositeSide;
+
+// ---------------------------------------------
+// HEDGE MODE
+// ---------------------------------------------
+
+if (positionMode === "HEDGE") {
   const selectedPositions = positions.filter(
     (p) => p.side === positionSide
   );
 
-  const oppositeSide =
+  oppositeSide =
     positionSide === "LONG" ? "SHORT" : "LONG";
 
   const oppositePositions = positions.filter(
@@ -857,9 +871,31 @@ stopLoss = normalizeOptionalPrice(stopLoss);
     );
   }
 
-  const selectedPosition = selectedPositions[0];
-  const oppositePosition = oppositePositions[0] || null;
+  selectedPosition = selectedPositions[0];
+  oppositePosition = oppositePositions[0] || null;
+}
 
+// ---------------------------------------------
+// ONE-WAY MODE
+// ---------------------------------------------
+
+else {
+  if (positions.length !== 1) {
+    throw new Error(
+      positions.length === 0
+        ? "No OPEN position exists to reverse"
+        : "Multiple OPEN positions found in ONE_WAY mode"
+    );
+  }
+
+  selectedPosition = positions[0];
+
+  oppositeSide =
+    selectedPosition.side === "LONG"
+      ? "SHORT"
+      : "LONG";
+}
+  
   const quantity = round(toNumber(selectedPosition.quantity));
   const entryPrice = toNumber(selectedPosition.entryPrice);
   const oldMargin = toNumber(selectedPosition.margin);
@@ -1043,7 +1079,9 @@ String(oppositePosition.marginMode || "").trim().toUpperCase() !== marginMode
   
 
   return {
-    action: "HEDGE_REVERSED",
+    action: positionMode === "HEDGE"
+  ? "HEDGE_REVERSED"
+  : "REVERSED",
     position: reversedPosition,
     closedPosition: selectedPosition,
     realizedPnl,

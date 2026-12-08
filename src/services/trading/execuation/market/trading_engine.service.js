@@ -5,6 +5,7 @@ const {
     TradingOrderFill,
     TradingPosition,
     TradingTransaction,
+    TradingIdempotency 
   } = require("../../../../models/trading");
  
   const {
@@ -43,6 +44,107 @@ const SymbolLeverageLimit = require(
   if (!Number.isFinite(FEE_RATE) || FEE_RATE < 0) {
   throw new Error("Invalid TRADING_FEE_RATE configuration");
 }
+
+
+
+const reserveMarketIdempotency = async ({
+  accountId,
+  idempotencyKey,
+  requestHash,
+}) => {
+  try {
+    const record = await TradingIdempotency.create({
+      accountId,
+      idempotencyKey,
+      requestHash,
+      status: "PENDING",
+    });
+
+    return {
+      owner: true,
+      record,
+    };
+  } catch (error) {
+    if (
+      error.name !== "SequelizeUniqueConstraintError" &&
+      error.original?.code !== "ER_DUP_ENTRY"
+    ) {
+      throw error;
+    }
+  }
+
+  // Existing key: lock its row so only one retry can claim it.
+  const retryTransaction = await sequelize.transaction();
+
+  try {
+    const existing = await TradingIdempotency.findOne({
+      where: {
+        accountId,
+        idempotencyKey,
+      },
+      transaction: retryTransaction,
+      lock: retryTransaction.LOCK.UPDATE,
+    });
+
+    if (!existing) {
+      throw new Error("Unable to retrieve idempotency record");
+    }
+
+    if (existing.requestHash !== requestHash) {
+      throw new Error(
+        "Idempotency key already used with a different order request"
+      );
+    }
+
+    if (existing.status === "COMPLETED") {
+      const response = existing.response
+        ? JSON.parse(existing.response)
+        : null;
+
+      await retryTransaction.rollback();
+
+      return {
+        owner: false,
+        response,
+      };
+    }
+
+    if (existing.status === "PENDING") {
+      throw new Error(
+        "This market order request is already being processed"
+      );
+    }
+
+    if (existing.status === "FAILED") {
+      await existing.update(
+        {
+          status: "PENDING",
+          response: null,
+          errorMessage: null,
+        },
+        { transaction: retryTransaction }
+      );
+
+      await retryTransaction.commit();
+
+      return {
+        owner: true,
+        record: existing,
+      };
+    }
+
+    throw new Error("Invalid idempotency record status");
+  } catch (error) {
+    if (!retryTransaction.finished) {
+      await retryTransaction.rollback();
+    }
+
+    throw error;
+  }
+};
+
+
+
   
   
   
@@ -70,6 +172,10 @@ const SymbolLeverageLimit = require(
 
     const transaction = await sequelize.transaction();
     let positionSymbolAcquired = false;
+let idempotencyReservation = null;
+let ownsIdempotencyReservation = false;
+let commitAttempted = false;
+let rollbackSucceeded = false;
   
     try {
       // ----------------------------------------------
@@ -303,6 +409,28 @@ const requestFingerprint = crypto
   .digest("hex");
 
 
+const reservation = await reserveMarketIdempotency({
+  accountId,
+  idempotencyKey,
+  requestHash: requestFingerprint,
+});
+
+if (!reservation.owner) {
+  if (reservation.response) {
+    await transaction.rollback();
+    return reservation.response;
+  }
+
+  throw new Error(
+    "Completed order response is unavailable"
+  );
+}
+
+idempotencyReservation = reservation.record;
+ownsIdempotencyReservation = true;
+
+
+
   // ----------------------------------------------
 // Check existing idempotent order
 // ----------------------------------------------
@@ -337,30 +465,35 @@ if (existingOrder) {
       "Previous order response is unavailable. Do not retry with a new key."
     );
   }
+await idempotencyReservation.update(
+  {
+    status: "COMPLETED",
+    response: JSON.stringify(savedRecord.response),
+    errorMessage: null,
+  },
+  { transaction }
+);
 
-  await transaction.rollback();
+commitAttempted = true;
+await transaction.commit();
 
-  return savedRecord.response;
+return savedRecord.response;
 }
 
 // ----------------------------------------------
-// Validate HEDGE reverse position
+// Validate explicit reverse position
 // ----------------------------------------------
 
 if (reversePosition) {
-  if (positionMode !== "HEDGE") {
-    throw new Error(
-      "Reverse position is only supported in HEDGE mode"
-    );
-  }
-
-  if (
-    (positionSide === "LONG" && side !== "SELL") ||
-    (positionSide === "SHORT" && side !== "BUY")
-  ) {
-    throw new Error(
-      "Invalid order side for reverse position"
-    );
+  if (positionMode === "HEDGE") {
+    if (
+      (positionSide === "LONG" && side !== "SELL") ||
+      (positionSide === "SHORT" && side !== "BUY")
+    ) {
+      throw new Error(
+        "Invalid order side for reverse position"
+      );
+    }
   }
 }
   
@@ -442,8 +575,8 @@ try {
 
 
   
-  // ----------------------------------------------
-// Validate HEDGE reverse target quantity
+// ----------------------------------------------
+// Validate reverse target position
 // ----------------------------------------------
 
 if (reversePosition) {
@@ -451,8 +584,10 @@ if (reversePosition) {
     where: {
       accountId,
       symbol,
-      side: positionSide,
       status: "OPEN",
+      ...(positionMode === "HEDGE"
+        ? { side: positionSide }
+        : {}),
     },
     transaction,
     lock: transaction.LOCK.UPDATE,
@@ -461,14 +596,22 @@ if (reversePosition) {
   if (reverseTargets.length !== 1) {
     throw new Error(
       reverseTargets.length === 0
-        ? `No OPEN ${positionSide} position found to reverse`
-        : `Duplicate OPEN ${positionSide} positions found`
+        ? "No OPEN position found to reverse"
+        : "Multiple OPEN positions found to reverse"
     );
   }
 
-  const existingQuantity = toNumber(
-    reverseTargets[0].quantity
-  );
+  const targetPosition = reverseTargets[0];
+
+  // Validate reverse direction.
+  const expectedOrderSide =
+    targetPosition.side === "LONG" ? "SELL" : "BUY";
+
+  if (side !== expectedOrderSide) {
+    throw new Error("Invalid order side for reverse position");
+  }
+
+  const existingQuantity = toNumber(targetPosition.quantity);
 
   if (
     !Number.isFinite(existingQuantity) ||
@@ -483,28 +626,24 @@ if (reversePosition) {
     );
   }
 
-const existingLeverage = toNumber(
-  reverseTargets[0].leverage
-);
+  const existingLeverage = toNumber(targetPosition.leverage);
 
-const existingMarginMode = String(
-  reverseTargets[0].marginMode || "ISOLATED"
-).toUpperCase();
+  const existingMarginMode = String(
+    targetPosition.marginMode || "ISOLATED"
+  ).toUpperCase();
 
-if (leverage !== existingLeverage) {
-  throw new Error(
-    `Reverse leverage must match existing position leverage: ${existingLeverage}x`
-  );
+  if (leverage !== existingLeverage) {
+    throw new Error(
+      `Reverse leverage must match existing position leverage: ${existingLeverage}x`
+    );
+  }
+
+  if (marginMode !== existingMarginMode) {
+    throw new Error(
+      `Reverse margin mode must match existing position margin mode: ${existingMarginMode}`
+    );
+  }
 }
-
-if (marginMode !== existingMarginMode) {
-  throw new Error(
-    `Reverse margin mode must match existing position margin mode: ${existingMarginMode}`
-  );
-}
-
-}   
-      
   
   
   
@@ -751,9 +890,7 @@ const oldUsedMargin = toNumber(account.usedMargin);
 
 if (
   !Number.isFinite(oldBalance) ||
-  oldBalance < 0 ||
   !Number.isFinite(oldAvailableBalance) ||
-  oldAvailableBalance < 0 ||
   !Number.isFinite(oldUsedMargin) ||
   oldUsedMargin < 0 ||
   !Number.isFinite(toNumber(account.totalFees)) ||
@@ -796,9 +933,7 @@ if (
   !Number.isFinite(newUsedMargin) ||
   !Number.isFinite(newTotalFees) ||
   !Number.isFinite(newRealizedPnl) ||
-  newBalance < 0 ||
-  newAvailableBalance < 0 ||
-  newUsedMargin < 0 ||
+  newUsedMargin < 0 ||  
   newTotalFees < 0
 ) {
   throw new Error("Invalid account financial calculation");
@@ -980,11 +1115,20 @@ await order.update(
   }
 );
   
+await idempotencyReservation.update(
+  {
+    status: "COMPLETED",
+    response: JSON.stringify(response),
+    errorMessage: null,
+  },
+  { transaction }
+);
       // ----------------------------------------------
       // Commit
       // ----------------------------------------------
   
-      await transaction.commit();
+   commitAttempted = true;
+await transaction.commit();
 
       // ----------------------------------------------
 // Synchronize TP/SL monitoring after commit
@@ -1013,16 +1157,46 @@ try {
       );
   return response;
      
-    } catch (error) {
-        if (!transaction.finished) {
-    await transaction.rollback();
-        if (positionSymbolAcquired) {
-      marketStream.releaseSymbol(symbol, "position");
-      positionSymbolAcquired = false;
+   } catch (error) {
+  if (!transaction.finished) {
+    try {
+      await transaction.rollback();
+      rollbackSucceeded = true;
+    } catch (rollbackError) {
+      console.error(
+        "Market order rollback failed:",
+        rollbackError.message
+      );
     }
   }
-      throw error;
+
+  if (positionSymbolAcquired) {
+    marketStream.releaseSymbol(symbol, "position");
+    positionSymbolAcquired = false;
+  }
+
+  // Mark FAILED only when rollback is confirmed.
+  // Never clear an uncertain commit.
+  if (
+    ownsIdempotencyReservation &&
+    rollbackSucceeded &&
+    !commitAttempted
+  ) {
+    try {
+      await idempotencyReservation.update({
+        status: "FAILED",
+        errorMessage: String(error.message || "Market order failed").slice(0, 2000),
+      });
+    } catch (statusError) {
+      console.error(
+        "Failed to update idempotency status:",
+        statusError.message
+      );
     }
+  }
+
+  throw error;
+}
   };
   
   // --------------------------------------------------

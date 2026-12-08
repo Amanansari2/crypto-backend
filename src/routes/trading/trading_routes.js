@@ -1,6 +1,7 @@
 const express = require("express");
 const authMiddleware = require("../../middlewares/auth.middleware");
 const {
+  getMarketOrderIdempotencyStatus,
   placeMarketOrder,
   placeLimitOrderController,
   updateTpSl,
@@ -13,6 +14,9 @@ const {
   getOrderHistory,  
   getTradingHistory,
   getPositionHistory,
+   getPositionMode,
+  checkPositionModeEligibility,
+  updatePositionMode
 } = require("../../controllers/trading/trading_controller");
 
 const router = express.Router();
@@ -80,4 +84,24 @@ router.get(
   getPositionHistory
 );
 
-module.exports = router;  
+router.get(
+  "/accounts/:accountId/position-mode-eligibility",
+  checkPositionModeEligibility
+);
+
+router.put(
+  "/accounts/:accountId/position-mode",
+  updatePositionMode 
+);
+
+router.get(
+  "/orders/idempotency/:idempotencyKey",
+  getMarketOrderIdempotencyStatus
+);
+
+router.get(
+  "/accounts/:accountId/position-mode",
+  getPositionMode
+);
+
+module.exports = router;   

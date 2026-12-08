@@ -648,14 +648,14 @@ if (!reduceOnly) {
       throw new Error("Invalid trading account financial data");
     }
 
-    if (
-      oldAvailableBalance <
-      totalRequired
-    ) {
-      throw new Error(
-        "Insufficient available balance"
-      );
-    }
+   if (
+  totalRequired > 0 &&
+  oldAvailableBalance < totalRequired
+) {
+  throw new Error(
+    "Insufficient available balance"
+  );
+}
 
     // --------------------------------------------------
     // Create trade ID

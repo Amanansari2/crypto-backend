@@ -5,6 +5,8 @@ const {
     TradingPosition,
     TradingTransaction,
   } = require("../../../models/trading");
+
+  const crypto = require("crypto");
   
   
   const sequelize = require("../../../config/db");
@@ -338,11 +340,11 @@ const remainingUnrealizedPnl =
       // --------------------------------------------------
       // Create closing order
       // --------------------------------------------------
-  
+ const closingOrderTradeId = crypto.randomUUID(); 
       const order =
         await TradingOrder.create(
           {
-            tradeId: position.tradeId,
+            tradeId: closingOrderTradeId,
             accountId,
             symbol,
             side,

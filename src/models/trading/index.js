@@ -3,6 +3,7 @@ const TradingOrder = require("./trading_order_model");
 const TradingOrderFill = require("./trading_order_fill_model");
 const TradingPosition = require("./trading_position_model");
 const TradingTransaction = require("./trading_transaction_model");
+const TradingIdempotency = require("./trading_idempotency_model");
 
 // Account → Orders
 TradingAccount.hasMany(TradingOrder, {
@@ -76,4 +77,5 @@ module.exports = {
   TradingOrderFill,
   TradingPosition,
   TradingTransaction,
+  TradingIdempotency,
 };
