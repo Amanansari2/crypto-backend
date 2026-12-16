@@ -7,6 +7,9 @@ const tradingEngine = require(
 
 const {
   updateTradeTpSl,
+   createAdditionalProtection,
+  updateAdditionalProtection,
+  cancelAdditionalProtection,
 } = require(
   "../../services/trading/risk/tp_sl_management.service"
 );
@@ -17,6 +20,10 @@ const TradingAccount = require(
 
 const TradingPosition = require(
   "../../models/trading/trading_position_model"
+);
+
+const TradingPositionProtection = require(
+  "../../models/trading/trading_position_protection_model"
 );
 
 const {
@@ -211,12 +218,22 @@ const updateTpSl = async (req, res) => {
       });
     }
 
-    const result = await updateTradeTpSl({
-      accountId,
-      tradeId: req.params.tradeId,
-      takeProfit: req.body.takeProfit,
-      stopLoss: req.body.stopLoss,
-    });
+   const result = await updateTradeTpSl({
+  accountId,
+  tradeId: req.params.tradeId,
+
+  takeProfit: req.body.takeProfit,
+  stopLoss: req.body.stopLoss,
+
+  takeProfitOrderType: req.body.takeProfitOrderType,
+  takeProfitLimitPrice: req.body.takeProfitLimitPrice,
+
+  stopLossOrderType: req.body.stopLossOrderType,
+  stopLossLimitPrice: req.body.stopLossLimitPrice,
+
+  takeProfitTriggerSource: req.body.takeProfitTriggerSource,
+  stopLossTriggerSource: req.body.stopLossTriggerSource,
+});
 
     return res.status(200).json(result);
   } catch (error) {
@@ -229,6 +246,112 @@ const updateTpSl = async (req, res) => {
   }
 };
 
+const createPositionProtection = async (req, res) => {
+  try {
+    const accountId = await getAuthenticatedTradingUid(req.auth.userId);
+
+    if (!accountId) {
+      return res.status(403).json({
+        success: false,
+        message: "Trading account not found for this user",
+      });
+    }
+
+    const result = await createAdditionalProtection({
+      accountId,
+      positionId: req.params.positionId,
+      quantity: req.body.quantity,
+
+      takeProfit: req.body.takeProfit,
+      stopLoss: req.body.stopLoss,
+
+      takeProfitOrderType: req.body.takeProfitOrderType,
+      takeProfitLimitPrice: req.body.takeProfitLimitPrice,
+      stopLossOrderType: req.body.stopLossOrderType,
+      stopLossLimitPrice: req.body.stopLossLimitPrice,
+
+      takeProfitTriggerSource: req.body.takeProfitTriggerSource,
+      stopLossTriggerSource: req.body.stopLossTriggerSource,
+    });
+
+    return res.status(201).json(result);
+  } catch (error) {
+    console.error("Create protection error:", error);
+
+    return res.status(400).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
+const modifyPositionProtection = async (req, res) => {
+  try {
+    const accountId = await getAuthenticatedTradingUid(req.auth.userId);
+
+    if (!accountId) {
+      return res.status(403).json({
+        success: false,
+        message: "Trading account not found for this user",
+      });
+    }
+
+    const result = await updateAdditionalProtection({
+      accountId,
+      positionId: req.params.positionId,
+      protectionId: req.params.protectionId,
+      quantity: req.body.quantity,
+
+      takeProfit: req.body.takeProfit,
+      stopLoss: req.body.stopLoss,
+
+      takeProfitOrderType: req.body.takeProfitOrderType,
+      takeProfitLimitPrice: req.body.takeProfitLimitPrice,
+      stopLossOrderType: req.body.stopLossOrderType,
+      stopLossLimitPrice: req.body.stopLossLimitPrice,
+
+      takeProfitTriggerSource: req.body.takeProfitTriggerSource,
+      stopLossTriggerSource: req.body.stopLossTriggerSource,
+    });
+
+    return res.status(200).json(result);
+  } catch (error) {
+    console.error("Modify protection error:", error);
+
+    return res.status(400).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
+const cancelPositionProtection = async (req, res) => {
+  try {
+    const accountId = await getAuthenticatedTradingUid(req.auth.userId);
+
+    if (!accountId) {
+      return res.status(403).json({
+        success: false,
+        message: "Trading account not found for this user",
+      });
+    }
+
+    const result = await cancelAdditionalProtection({
+      accountId,
+      positionId: req.params.positionId,
+      protectionId: req.params.protectionId,
+    });
+
+    return res.status(200).json(result);
+  } catch (error) {
+    console.error("Cancel protection error:", error);
+
+    return res.status(400).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
 
 
 
@@ -321,9 +444,71 @@ const getOpenPositions = async (req, res) => {
       order: [["createdAt", "DESC"]],
     });
 
+    const positionIds = positions.map((position) => position.id);
+
+    const protections = positionIds.length
+      ? await TradingPositionProtection.findAll({
+          where: {
+            positionId: positionIds,
+            status: "ACTIVE",
+          },
+          order: [["createdAt", "ASC"]],
+        })
+      : [];
+
+    const protectionsByPosition = new Map();
+
+    for (const protection of protections) {
+      const key = String(protection.positionId);
+
+      if (!protectionsByPosition.has(key)) {
+        protectionsByPosition.set(key, []);
+      }
+
+      protectionsByPosition.get(key).push(protection.toJSON());
+    }
+
+    const formattedPositions = positions.map((position) => {
+      const positionData = position.toJSON();
+
+      const activeProtections =
+        protectionsByPosition.get(String(position.id)) || [];
+
+      const allocatedQuantity = activeProtections.reduce(
+        (sum, protection) => sum + Number(protection.quantity || 0),
+        0
+      );
+
+      const totalQuantity = Number(position.quantity || 0);
+
+      const mainQuantity = Number(
+        Math.max(0, totalQuantity - allocatedQuantity).toFixed(8)
+      );
+
+      return {
+        ...positionData,
+
+        mainProtection: {
+          quantity: mainQuantity,
+          takeProfit: position.takeProfit,
+          stopLoss: position.stopLoss,
+
+          takeProfitOrderType: position.takeProfitOrderType,
+          takeProfitLimitPrice: position.takeProfitLimitPrice,
+          stopLossOrderType: position.stopLossOrderType,
+          stopLossLimitPrice: position.stopLossLimitPrice,
+
+          takeProfitTriggerSource: position.takeProfitTriggerSource,
+          stopLossTriggerSource: position.stopLossTriggerSource,
+        },
+
+        protections: activeProtections,
+      };
+    });
+
     return res.status(200).json({
       success: true,
-      positions,
+      positions: formattedPositions,
     });
   } catch (error) {
     console.error("❌ Get open positions error:", error.message);
@@ -337,9 +522,15 @@ const getOpenPositions = async (req, res) => {
 
 
 
+
+
+
+
 const closePosition = async (req, res) => {
   try {
-    const accountId = await getAuthenticatedTradingUid(req.auth.userId);
+    const accountId = await getAuthenticatedTradingUid(
+      req.auth.userId
+    );
 
     if (!accountId) {
       return res.status(403).json({
@@ -348,18 +539,114 @@ const closePosition = async (req, res) => {
       });
     }
 
-    const result = await closeTrade({
-      accountId,
-      symbol: req.body.symbol,
-      tradeId: req.params.tradeId,
-      quantity: req.body.quantity,
-      side: req.body.side,
-      orderType: "MARKET",
+    const {
+      symbol,
+      quantity,
+      side,
+      price,
+    } = req.body;
+
+    // ------------------------------------------
+    // 1. PRICE EMPTY = MARKET PARTIAL CLOSE
+    // ------------------------------------------
+
+    const hasLimitPrice =
+      price !== undefined &&
+      price !== null &&
+      String(price).trim() !== "";
+
+    if (!hasLimitPrice) {
+      const result = await closeTrade({
+        accountId,
+        symbol,
+        tradeId: req.params.tradeId,
+        quantity,
+        side,
+        orderType: "MARKET",
+      });
+
+      return res.status(200).json(result);
+    }
+
+    // ------------------------------------------
+    // 2. PRICE PROVIDED = LIMIT PARTIAL CLOSE
+    // ------------------------------------------
+
+    const limitPrice = Number(price);
+
+    if (!Number.isFinite(limitPrice) || limitPrice <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Limit price must be greater than 0",
+      });
+    }
+
+    const normalizedSymbol = String(symbol || "")
+      .trim()
+      .toUpperCase();
+
+    const position = await TradingPosition.findOne({
+      where: {
+        tradeId: req.params.tradeId,
+        accountId,
+        symbol: normalizedSymbol,
+        status: "OPEN",
+      },
     });
 
-    return res.status(200).json(result);
+    if (!position) {
+      return res.status(404).json({
+        success: false,
+        message: "Open position not found",
+      });
+    }
+
+    const account = await TradingAccount.findOne({
+      where: {
+        accountId,
+        status: "ACTIVE",
+      },
+      attributes: ["positionMode"],
+    });
+
+    if (!account) {
+      return res.status(404).json({
+        success: false,
+        message: "Trading account not found",
+      });
+    }
+
+    const positionMode = String(
+      account.positionMode || "ONE_WAY"
+    ).toUpperCase();
+
+    const result = await placeLimitOrder({
+      accountId,
+      symbol: normalizedSymbol,
+      side,
+      quantity,
+      price: limitPrice,
+
+      leverage: position.leverage,
+      marginMode: position.marginMode,
+
+      reduceOnly: false,
+
+      positionSide:
+        positionMode === "HEDGE"
+          ? position.side
+          : null,
+
+      idempotencyKey:
+        req.get("Idempotency-Key") ||
+        req.body.idempotencyKey ||
+        require("crypto").randomUUID(),
+    });
+
+    return res.status(201).json(result);
+
   } catch (error) {
-    console.error("❌ Close position error:", error.message);
+    console.error("❌ Close position error:", error);
 
     return res.status(400).json({
       success: false,
@@ -367,6 +654,41 @@ const closePosition = async (req, res) => {
     });
   }
 };
+
+
+
+
+
+// const closePosition = async (req, res) => {
+//   try {
+//     const accountId = await getAuthenticatedTradingUid(req.auth.userId);
+
+//     if (!accountId) {
+//       return res.status(403).json({
+//         success: false,
+//         message: "Trading account not found for this user",
+//       });
+//     }
+
+//    const result = await closeTrade({
+//   accountId,
+//   symbol: req.body.symbol,
+//   tradeId: req.params.tradeId,
+//   quantity: req.body.quantity,
+//   side: req.body.side,
+//   orderType: "MARKET",
+// });
+
+//     return res.status(200).json(result);
+//   } catch (error) {
+//     console.error("❌ Close position error:", error.message);
+
+//     return res.status(400).json({
+//       success: false,
+//       message: error.message,
+//     });
+//   }
+// };
 
 
 //==========================================>>>>>>>>>>>
@@ -1243,7 +1565,10 @@ module.exports = {
   getTradingHistory,
   getPositionHistory,
   checkPositionModeEligibility,
-  updatePositionMode
+  updatePositionMode,
+  createPositionProtection,
+modifyPositionProtection,
+cancelPositionProtection,
 };
 
 

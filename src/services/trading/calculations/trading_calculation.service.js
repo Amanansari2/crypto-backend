@@ -1,8 +1,4 @@
 
-
-
-
-
 const assertFinite = (value, name) => {
   if (!Number.isFinite(Number(value))) {
     throw new Error(`Invalid ${name}`);

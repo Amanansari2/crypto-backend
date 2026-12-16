@@ -3,6 +3,7 @@ const {
     TradingOrder,
     TradingOrderFill,
     TradingPosition,
+    TradingPositionProtection,
     TradingTransaction,
   } = require("../../../models/trading");
 
@@ -47,15 +48,18 @@ const {
    * - Stop Loss
    */
   const closeTrade = async ({
-    accountId,
-    symbol,
-    tradeId,
-    quantity,
-    side,
-    orderType = "MARKET",
-    executionPrice = null,
-    triggerPrice = null,
-  }) => {
+  accountId,
+  symbol,
+  tradeId,
+  quantity,
+  side,
+  orderType = "MARKET",
+  executionPrice = null,
+  requestedPrice = null,
+  triggerPrice = null,
+  isTpSlExecution = false,
+  protectionId = null,
+}) => {
     const transaction = await sequelize.transaction();
   
     try {
@@ -88,6 +92,9 @@ symbol = String(symbol).trim().toUpperCase();
 tradeId = String(tradeId).trim();
 side = String(side || "").trim().toUpperCase();
 quantity = toNumber(quantity);
+orderType = String(orderType || "MARKET")
+  .trim()
+  .toUpperCase();
   
       if (!accountId) {
         throw new Error("Account ID is required");
@@ -108,6 +115,42 @@ quantity = toNumber(quantity);
       if (!Number.isFinite(quantity) || quantity <= 0) {
         throw new Error("Close quantity must be greater than 0");
       }
+
+      if (orderType !== "MARKET") {
+  throw new Error(
+    "Only MARKET close is currently supported"
+  );
+}
+
+if (
+  executionPrice !== null &&
+  (
+    !Number.isFinite(Number(executionPrice)) ||
+    Number(executionPrice) <= 0
+  )
+) {
+  throw new Error("Invalid execution price");
+}
+
+const hasRequestedPrice =
+  requestedPrice !== undefined &&
+  requestedPrice !== null &&
+  requestedPrice !== "";
+
+if (hasRequestedPrice) {
+  const parsedRequestedPrice = Number(requestedPrice);
+
+  if (
+    !Number.isFinite(parsedRequestedPrice) ||
+    parsedRequestedPrice <= 0
+  ) {
+    throw new Error("Invalid requested close price");
+  }
+
+  throw new Error(
+    "Limit close is not supported yet. Use MARKET close without a price."
+  );
+}
   
       // --------------------------------------------------
       // Account
@@ -146,6 +189,98 @@ quantity = toNumber(quantity);
           `No open position exists for tradeId ${tradeId}`
         );
       }
+
+      // --------------------------------------------------
+// ADDITIONAL TP/SL: LOCK AND VALIDATE PROTECTION
+// --------------------------------------------------
+
+let lockedProtection = null;
+
+if (protectionId) {
+  lockedProtection = await TradingPositionProtection.findOne({
+    where: {
+      id: protectionId,
+      positionId: position.id,
+      accountId,
+      status: "ACTIVE",
+    },
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+
+  if (!lockedProtection) {
+    throw new Error(
+      "Protection is no longer active or does not exist"
+    );
+  }
+
+  const protectionQuantity = toNumber(
+    lockedProtection.quantity
+  );
+
+  if (
+    !Number.isFinite(protectionQuantity) ||
+    protectionQuantity <= 0
+  ) {
+    throw new Error("Invalid protection quantity");
+  }
+
+  if (
+  Math.abs(
+    round(quantity) - round(protectionQuantity)
+  ) > 0.00000001
+) {
+  throw new Error(
+    "Close quantity must match protection quantity"
+  );
+}
+  
+  await lockedProtection.update(
+  {
+    status: "COMPLETED",
+  },
+  { transaction }
+);
+}
+
+
+// --------------------------------------------------
+// MAIN TP/SL: VALIDATE CURRENT UNALLOCATED QUANTITY
+// --------------------------------------------------
+
+if (isTpSlExecution && !protectionId) {
+  const activeProtections =
+    await TradingPositionProtection.findAll({
+      where: {
+        positionId: position.id,
+        status: "ACTIVE",
+      },
+      attributes: ["quantity"],
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+
+  const allocatedQuantity = round(
+    activeProtections.reduce(
+      (total, protection) =>
+        total + toNumber(protection.quantity),
+      0
+    )
+  );
+
+  const currentMainQuantity = round(
+    toNumber(position.quantity) - allocatedQuantity
+  );
+
+  if (
+    currentMainQuantity <= 0.00000001 ||
+    Math.abs(quantity - currentMainQuantity) > 0.00000001
+  ) {
+    throw new Error(
+      "Main TP/SL quantity changed. Trigger must be recalculated."
+    );
+  }
+}
   
       const positionSide = position.side;
 
@@ -253,7 +388,111 @@ if (side !== expectedCloseSide) {
           `Cannot close ${quantity} ${symbol}. Open position quantity is only ${oldQuantity}`
         );
       }
-  
+      
+
+
+// --------------------------------------------------
+// MANUAL CLOSE: RECONCILE TP/SL ALLOCATIONS
+// --------------------------------------------------
+
+if (!isTpSlExecution) {
+  const activeProtections = await TradingPositionProtection.findAll({
+    where: {
+      positionId: position.id,
+      status: "ACTIVE",
+    },
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+
+  const protectionTotal = round(
+    activeProtections.reduce(
+      (total, protection) =>
+        total + toNumber(protection.quantity),
+      0
+    )
+  );
+
+  const mainQuantity = round(oldQuantity - protectionTotal);
+
+  if (mainQuantity < -0.00000001) {
+    throw new Error(
+      "Protection allocation exceeds open position quantity"
+    );
+  }
+
+  // Main quantity is consumed first.
+  const protectionCloseQuantity = round(
+    Math.max(0, quantity - Math.max(0, mainQuantity))
+  );
+
+  if (protectionCloseQuantity > 0.00000001) {
+    if (protectionTotal <= 0) {
+      throw new Error("Invalid active protection allocation");
+    }
+
+    // Reduce all active protections by equal absolute quantity.
+let remainingToReduce = protectionCloseQuantity;
+
+const quantities = activeProtections.map((protection) => ({
+  protection,
+  quantity: toNumber(protection.quantity),
+}));
+
+while (remainingToReduce > 0.00000001) {
+  const eligible = quantities.filter(
+    (item) => item.quantity > 0.00000001
+  );
+
+  if (eligible.length === 0) {
+    throw new Error(
+      "Unable to reconcile protection quantities"
+    );
+  }
+
+  const equalReduction =
+    remainingToReduce / eligible.length;
+
+  let totalReduced = 0;
+
+  for (const item of eligible) {
+    const reduction = Math.min(
+      item.quantity,
+      equalReduction
+    );
+
+    item.quantity = round(item.quantity - reduction);
+    totalReduced = round(totalReduced + reduction);
+  }
+
+  if (totalReduced <= 0) {
+    throw new Error(
+      "Protection quantity reduction failed"
+    );
+  }
+
+  remainingToReduce = round(
+    remainingToReduce - totalReduced
+  );
+}
+
+for (const item of quantities) {
+  await item.protection.update(
+    item.quantity <= 0.00000001
+      ? {
+          quantity: 0,
+          status: "CANCELLED",
+        }
+      : {
+          quantity: item.quantity,
+        },
+    { transaction }
+  );
+}
+  }
+}
+
+
       // --------------------------------------------------
       // Closing notional + fee
       // --------------------------------------------------
@@ -390,6 +629,36 @@ const remainingUnrealizedPnl =
             transaction,
           }
         );
+
+        let clearMainTpSl = false;
+
+if (!isTpSlExecution && remainingQuantity > 0) {
+  const remainingProtections =
+    await TradingPositionProtection.findAll({
+      where: {
+        positionId: position.id,
+        status: "ACTIVE",
+      },
+      attributes: ["quantity"],
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+
+  const allocatedQuantity = round(
+    remainingProtections.reduce(
+      (total, protection) =>
+        total + toNumber(protection.quantity),
+      0
+    )
+  );
+
+  const remainingMainQuantity = round(
+    remainingQuantity - allocatedQuantity
+  );
+
+  clearMainTpSl =
+    remainingMainQuantity <= 0.00000001;
+}
   
       // --------------------------------------------------
       // Update position
@@ -427,16 +696,20 @@ const remainingUnrealizedPnl =
       } else {
         updatedPosition =
           await position.update(
-            {
-              quantity:
-                round(remainingQuantity),
-              markPrice,
-              margin:
-                round(remainingMargin),
-              unrealizedPnl: remainingUnrealizedPnl,
-              realizedPnl:
-                round(totalRealizedPnl),
-            },
+          {
+  quantity: round(remainingQuantity),
+  markPrice,
+  margin: round(remainingMargin),
+  unrealizedPnl: remainingUnrealizedPnl,
+  realizedPnl: round(totalRealizedPnl),
+
+  ...(clearMainTpSl
+    ? {
+        takeProfit: null,
+        stopLoss: null,
+      }
+    : {}),
+},
             {
               transaction,
             }
@@ -634,6 +907,30 @@ balanceAfter: round(oldBalance),
       // --------------------------------------------------
   
       await transaction.commit();
+
+      // --------------------------------------------------
+// ADDITIONAL TP/SL COMPLETED EVENT
+// --------------------------------------------------
+
+if (lockedProtection) {
+  sendToAccount(accountId, {
+    type: "ADDITIONAL_PROTECTION_COMPLETED",
+    accountId,
+    positionId: position.id,
+    protectionId: lockedProtection.id,
+    tradeId,
+    symbol,
+    status: "COMPLETED",
+    executedOrderId: order.id,
+    orderType,
+    quantity,
+    timestamp: Date.now(),
+  });
+
+  console.log(
+    `📡 ADDITIONAL PROTECTION COMPLETED EVENT SENT | protectionId=${lockedProtection.id}`
+  );
+}
 
     if (remainingQuantity <= 0) {
   console.log(

@@ -3,6 +3,7 @@ const {
   TradingOrder,
   TradingOrderFill,
   TradingPosition,
+  TradingPositionProtection,
   TradingTransaction,
 } = require("../../../../models/trading");
 
@@ -270,77 +271,39 @@ const runOpenLimitOrderScan = async (symbol = null) => {
       order: [["id", "ASC"]],
     });
 
-const availableLiquidityBySymbol = new Map();
+    for (const order of orders) {
+      if (executingOrderIds.has(order.id)) {
+        continue;
+      }
 
-for (const order of orders) {
-  if (executingOrderIds.has(order.id)) {
-    continue;
-  }
+      const orderSymbol = String(order.symbol)
+        .trim()
+        .toUpperCase();
 
-  const orderSymbol = String(order.symbol)
-    .trim()
-    .toUpperCase();
+      const marketData = marketStream.getMarketData(orderSymbol);
 
-  const marketData = marketStream.getMarketData(orderSymbol);
+      if (!marketData) {
+        continue;
+      }
 
- 
+      if (!shouldTriggerLimitOrder(order, marketData)) {
+        continue;
+      }
 
-  if (!marketData) {
-    continue;
-  }
+      executingOrderIds.add(order.id);
 
-  // Maintain independent liquidity for every symbol.
-  if (!availableLiquidityBySymbol.has(orderSymbol)) {
-    availableLiquidityBySymbol.set(orderSymbol, {
-      BUY: Math.max(0, Number(marketData.askQuantity) || 0),
-      SELL: Math.max(0, Number(marketData.bidQuantity) || 0),
-    });
-  }
-
-  const availableLiquidity =
-    availableLiquidityBySymbol.get(orderSymbol);
-
-  if (!shouldTriggerLimitOrder(order, marketData)) {
-    continue;
-  }
-
-  executingOrderIds.add(order.id);
-
-  try {
-    const executionResult = await executeLimitOrder(
-      order,
-      marketData,
-      availableLiquidity
-    );
-
-    if (
-      executionResult?.success &&
-      executionResult.executedQuantity > 0
-    ) {
-      const orderSide = String(order.side).toUpperCase();
-
-      availableLiquidity[orderSide] = Math.max(
-        0,
-        Number(
-          (
-            availableLiquidity[orderSide] -
-            executionResult.executedQuantity
-          ).toFixed(8)
-        )
-      );
+      try {
+        await executeLimitOrder(order);
+      } catch (error) {
+        console.error( 
+          `❌ LIMIT ORDER EXECUTION FAILED | orderId=${order.id}`,
+          error.stack || error
+        );
+      } finally {
+        executingOrderIds.delete(order.id);
+      }
     }
-  } catch (error) {
-    console.error(
-      `❌ LIMIT ORDER EXECUTION FAILED | orderId=${order.id}`,
-      error.stack || error
-    );
-  } finally {
-    executingOrderIds.delete(order.id);
-  }
-}
-
-   
-  } catch (error) {
+  } catch (error) { 
     console.error(
       "❌ LIMIT ORDER SCAN FAILED",
       {
@@ -457,8 +420,6 @@ if (!normalizedSymbol) {
 
 const executeLimitOrder = async (
   order,
-  marketData,
-  availableLiquidity
 ) => {
   const transaction =
     await sequelize.transaction();
@@ -559,47 +520,19 @@ if (
       return;
     }
 
-
-    // --------------------------------------------------
-// Validate fresh available liquidity
+// --------------------------------------------------
+// Execute full remaining LIMIT quantity
 // --------------------------------------------------
 
-const freshSideLiquidity = Number(
-  side === "BUY"
-    ? freshMarketData.askQuantity
-    : freshMarketData.bidQuantity
-);
-
-const availableSideLiquidity = Number(
-  side === "BUY"
-    ? availableLiquidity?.BUY
-    : availableLiquidity?.SELL
-);
-
-if (
-  !Number.isFinite(freshSideLiquidity) ||
-  freshSideLiquidity <= 0 ||
-  !Number.isFinite(availableSideLiquidity) ||
-  availableSideLiquidity <= 0
-) {
-  await transaction.rollback();
-  return;
-}
-
-// Never exceed the scan budget or fresh market liquidity.
 let quantity = Number(
-  Math.min(
-    remainingQuantity,
-    availableSideLiquidity,
-    freshSideLiquidity
-  ).toFixed(8)
+  remainingQuantity.toFixed(8)
 );
 
-if (quantity <= 0) {
+if (!Number.isFinite(quantity) || quantity <= 0) {
   await transaction.rollback();
   return;
 }
-
+ 
     // --------------------------------------------------
     // Execution price
     // --------------------------------------------------
@@ -692,6 +625,8 @@ if (!Number.isFinite(fee) || fee < 0) {
 const isReduceOnly = Boolean(lockedOrder.reduceOnly);
 
 let cancelRemainingReduceOnly = false;
+let reduceOnlyPosition = null;
+let clearMainTpSlAfterFill = false;
 
 
 if (isReduceOnly) {
@@ -718,6 +653,7 @@ if (isReduceOnly) {
   }
 
   const position = positions[0];
+  reduceOnlyPosition = position;
 
   if (!position) {
    const savedData = lockedOrder.idempotencyResponse
@@ -840,6 +776,140 @@ await lockedOrder.update(
   if (quantity <= 0) {
     throw new Error("Invalid REDUCE-ONLY execution quantity");
   }
+  // --------------------------------------------------
+// RECONCILE TP/SL AFTER ACTUAL REDUCE-ONLY LIMIT FILL
+// --------------------------------------------------
+
+const activeProtections =
+  await TradingPositionProtection.findAll({
+    where: {
+      positionId: reduceOnlyPosition.id,
+      status: "ACTIVE",
+    },
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+
+const protectionTotal = Number(
+  activeProtections.reduce(
+    (total, protection) =>
+      total + Number(protection.quantity || 0),
+    0
+  ).toFixed(8)
+);
+
+const mainQuantity = Number(
+  (positionQuantity - protectionTotal).toFixed(8)
+);
+
+if (mainQuantity < -0.00000001) {
+  throw new Error(
+    "Protection allocation exceeds open position quantity"
+  );
+}
+
+// Main TP/SL quantity is consumed first.
+const protectionCloseQuantity = Number(
+  Math.max(
+    0,
+    quantity - Math.max(0, mainQuantity)
+  ).toFixed(8)
+);
+
+const updatedProtections = activeProtections.map(
+  (protection) => ({
+    protection,
+    quantity: Number(protection.quantity),
+  })
+);
+
+if (protectionCloseQuantity > 0.00000001) {
+  if (protectionTotal <= 0) {
+    throw new Error("Invalid active protection allocation");
+  }
+
+  let remainingToReduce = protectionCloseQuantity;
+
+  // Reduce Additional TP/SL quantities equally.
+  while (remainingToReduce > 0.00000001) {
+    const eligible = updatedProtections.filter(
+      (item) => item.quantity > 0.00000001
+    );
+
+    if (eligible.length === 0) {
+      throw new Error(
+        "Unable to reconcile protection quantities"
+      );
+    }
+
+    const equalReduction =
+      remainingToReduce / eligible.length;
+
+    let totalReduced = 0;
+
+    for (const item of eligible) {
+      const reduction = Math.min(
+        item.quantity,
+        equalReduction
+      );
+
+      item.quantity = Number(
+        (item.quantity - reduction).toFixed(8)
+      );
+
+      totalReduced = Number(
+        (totalReduced + reduction).toFixed(8)
+      );
+    }
+
+    if (totalReduced <= 0) {
+      throw new Error(
+        "Protection quantity reduction failed"
+      );
+    }
+
+    remainingToReduce = Number(
+      (remainingToReduce - totalReduced).toFixed(8)
+    );
+  }
+
+  for (const item of updatedProtections) {
+    await item.protection.update(
+      item.quantity <= 0.00000001
+        ? {
+            quantity: 0,
+            status: "CANCELLED",
+          }
+        : {
+            quantity: item.quantity,
+          },
+      { transaction }
+    );
+  }
+}
+
+// Check whether Main TP/SL allocation is exhausted.
+const remainingPositionQuantity = Number(
+  (positionQuantity - quantity).toFixed(8)
+);
+
+const remainingProtectionQuantity = Number(
+  updatedProtections.reduce(
+    (total, item) => total + item.quantity,
+    0
+  ).toFixed(8)
+);
+
+const remainingMainQuantity = Number(
+  (
+    remainingPositionQuantity -
+    remainingProtectionQuantity
+  ).toFixed(8)
+);
+
+clearMainTpSlAfterFill =
+  remainingPositionQuantity > 0.00000001 &&
+  remainingMainQuantity <= 0.00000001;
 }
 
 notional = calculateNotional(quantity, executionPrice);
@@ -890,6 +960,57 @@ if (
     const oldTotalFees =
       Number(account.totalFees);
 
+
+// --------------------------------------------------
+// Read and reconcile reserved MARGIN ledger
+// --------------------------------------------------
+
+const marginTransaction = await TradingTransaction.findOne({
+  where: {
+    accountId: lockedOrder.accountId,
+    type: "MARGIN",
+    referenceType: "ORDER",
+    referenceId: lockedOrder.id,
+  },
+  transaction,
+  lock: transaction.LOCK.UPDATE,
+});
+
+if (!marginTransaction) {
+  throw new Error(
+    `Reserved MARGIN transaction not found | orderId=${lockedOrder.id}`
+  );
+}
+
+const previousMarginAmount = Number(marginTransaction.amount);
+
+if (
+  !Number.isFinite(previousMarginAmount) ||
+  previousMarginAmount > 0.00000001
+) {
+  throw new Error(
+    `Invalid reserved MARGIN ledger amount | orderId=${lockedOrder.id}`
+  );
+}
+
+const remainingReservedMargin = Math.abs(previousMarginAmount);
+
+// On final fill, consume the exact remaining ledger reservation.
+const isFinalFill =
+  quantity >= remainingQuantity - 0.00000001;
+
+const marginToRelease = isFinalFill
+  ? remainingReservedMargin
+  : Math.min(reservedMargin, remainingReservedMargin);
+
+console.log("🔍 LIMIT MARGIN RECONCILIATION", {
+  orderId: lockedOrder.id,
+  reservedMargin,
+  previousMarginAmount,
+  marginToRelease,
+  isFinalFill,
+});
+
     // --------------------------------------------------
     // Convert reservation to actual fill
     // --------------------------------------------------
@@ -931,6 +1052,22 @@ const executionMarkPrice =
     });
 
     const position = positionResult.position;
+
+    // Clear exhausted Main TP/SL.
+// Additional protections remain untouched.
+if (
+  clearMainTpSlAfterFill &&
+  position &&
+  position.status === "OPEN"
+) {
+  await position.update(
+    {
+      takeProfit: null,
+      stopLoss: null,
+    },
+    { transaction } 
+  );
+}
 
     const netMarginChange = Number(
       positionResult.netMarginChange
@@ -985,7 +1122,7 @@ if (Math.abs(totalSegmentQuantity - quantity) > 0.00000001) {
 
     const additionalMarginRequired = Math.max(
       0,
-      netMarginChange - reservedMargin
+      netMarginChange - marginToRelease
     );
 
    if (
@@ -999,13 +1136,13 @@ if (Math.abs(totalSegmentQuantity - quantity) > 0.00000001) {
 
     const newAvailableBalance =
       oldAvailableBalance +
-      reservedMargin -
+      marginToRelease  -
       netMarginChange +
       realizedPnl;
 
     const newUsedMargin =
       oldUsedMargin -
-      reservedMargin +
+      marginToRelease  +
       netMarginChange;
 
     const newTotalFees = oldTotalFees + fee;
@@ -1170,56 +1307,17 @@ if (lockedOrder.idempotencyResponse) {
  // --------------------------------------------------
 // Update reserved MARGIN transaction
 // --------------------------------------------------
-
-const marginTransaction = await TradingTransaction.findOne({
-  where: {
-    accountId: lockedOrder.accountId,
-    type: "MARGIN",
-    referenceType: "ORDER",
-    referenceId: lockedOrder.id,
-  },
-  transaction,
-  lock: transaction.LOCK.UPDATE,
-});
-
-if (!marginTransaction) {
-  throw new Error(
-    `Reserved MARGIN transaction not found | orderId=${lockedOrder.id}`
-  );
-}
-
-const previousMarginAmount = Number(
-  marginTransaction.amount
+const updatedMarginAmount = Number(
+  (previousMarginAmount + marginToRelease).toFixed(8)
 );
-
-if (
-  !Number.isFinite(previousMarginAmount) ||
-  previousMarginAmount > 0.00000001
-) {
-  throw new Error(
-    `Invalid reserved MARGIN ledger amount | orderId=${lockedOrder.id}`
-  );
-}
-
-// Existing amount is negative.
-// Adding the consumed reservation reduces its negative value.
-let updatedMarginAmount = Number(
-  (previousMarginAmount + reservedMargin).toFixed(8)
-);
-
-if (updatedMarginAmount > 0.00000001) {
-  throw new Error(
-    `Reserved MARGIN ledger mismatch | orderId=${lockedOrder.id}`
-  );
-}
-
-if (Math.abs(updatedMarginAmount) < 0.00000001) {
-  updatedMarginAmount = 0;
-}
 
 await marginTransaction.update(
   {
-    amount: updatedMarginAmount,
+    amount:
+      Math.abs(updatedMarginAmount) < 0.00000001
+        ? 0
+        : updatedMarginAmount,
+
     description:
       `LIMIT ${side} ${symbol} | Filled: ${newFilledQuantity}/${originalQuantity}`,
   },
@@ -1227,6 +1325,7 @@ await marginTransaction.update(
     transaction,
   }
 );
+
 
     // --------------------------------------------------
     // Commit

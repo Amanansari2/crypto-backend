@@ -16,7 +16,10 @@ const {
   getPositionHistory,
    getPositionMode,
   checkPositionModeEligibility,
-  updatePositionMode
+  updatePositionMode,
+  createPositionProtection,
+modifyPositionProtection,
+cancelPositionProtection,
 } = require("../../controllers/trading/trading_controller");
 
 const router = express.Router();
@@ -102,6 +105,24 @@ router.get(
 router.get(
   "/accounts/:accountId/position-mode",
   getPositionMode
+);
+
+
+// Additional TP/SL protections
+
+router.post(
+  "/positions/:positionId/protections",
+  createPositionProtection
+);
+
+router.put(
+  "/positions/:positionId/protections/:protectionId",
+  modifyPositionProtection
+);
+
+router.delete(
+  "/positions/:positionId/protections/:protectionId",
+  cancelPositionProtection
 );
 
 module.exports = router;   

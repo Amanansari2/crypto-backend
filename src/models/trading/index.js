@@ -4,6 +4,7 @@ const TradingOrderFill = require("./trading_order_fill_model");
 const TradingPosition = require("./trading_position_model");
 const TradingTransaction = require("./trading_transaction_model");
 const TradingIdempotency = require("./trading_idempotency_model");
+const TradingPositionProtection = require("./trading_position_protection_model");
 
 // Account → Orders
 TradingAccount.hasMany(TradingOrder, {
@@ -71,11 +72,23 @@ TradingOrderFill.belongsTo(TradingAccount, {
   as: "account",
 });
 
+// Position → Protections
+TradingPosition.hasMany(TradingPositionProtection, {
+  foreignKey: "positionId",
+  as: "protections",
+});
+
+TradingPositionProtection.belongsTo(TradingPosition, {
+  foreignKey: "positionId",
+  as: "position",
+});
+
 module.exports = {
   TradingAccount,
   TradingOrder,
   TradingOrderFill,
   TradingPosition,
+  TradingPositionProtection,
   TradingTransaction,
   TradingIdempotency,
 };

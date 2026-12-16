@@ -2,6 +2,7 @@ const {
   TradingAccount,
   TradingOrder,
   TradingTransaction,
+   TradingPosition,
 } = require("../../../../models/trading");
 
 
@@ -137,37 +138,67 @@ if (effectiveStopLoss !== null && effectiveStopLoss !== undefined) {
   effectiveStopLoss = null;
 }
 
-// Match existing LIMIT order placement rules.
-if (order.side === "BUY") {
+// Match LIMIT order placement rules for ONE_WAY and HEDGE.
+
+const positionMode = String(
+  account.positionMode || ""
+).trim().toUpperCase();
+
+if (!["ONE_WAY", "HEDGE"].includes(positionMode)) {
+  throw new Error("Invalid account position mode");
+}
+
+const targetPositionSide =
+  positionMode === "HEDGE"
+    ? String(order.positionSide || "").toUpperCase()
+    : order.side === "BUY"
+      ? "LONG"
+      : order.side === "SELL"
+        ? "SHORT"
+        : null;
+
+if (!["LONG", "SHORT"].includes(targetPositionSide)) {
+  throw new Error("Invalid order position side");
+}
+
+if (targetPositionSide === "LONG") {
   if (
     effectiveTakeProfit !== null &&
     effectiveTakeProfit <= price
   ) {
-    throw new Error("BUY take profit must be above limit price");
+    throw new Error(
+      "LONG take profit must be above limit price"
+    );
   }
 
   if (
     effectiveStopLoss !== null &&
     effectiveStopLoss >= price
   ) {
-    throw new Error("BUY stop loss must be below limit price");
+    throw new Error(
+      "LONG stop loss must be below limit price"
+    );
   }
-} else if (order.side === "SELL") {
+}
+
+if (targetPositionSide === "SHORT") {
   if (
     effectiveTakeProfit !== null &&
     effectiveTakeProfit >= price
   ) {
-    throw new Error("SELL take profit must be below limit price");
+    throw new Error(
+      "SHORT take profit must be below limit price"
+    );
   }
 
   if (
     effectiveStopLoss !== null &&
     effectiveStopLoss <= price
   ) {
-    throw new Error("SELL stop loss must be above limit price");
+    throw new Error(
+      "SHORT stop loss must be above limit price"
+    );
   }
-} else {
-  throw new Error("Invalid limit order side");
 }
 
    const leverage = Number(order.leverage);
@@ -208,6 +239,145 @@ if (
 }
 
 const isReduceOnly = Boolean(order.reduceOnly);
+
+// --------------------------------------------------
+// Validate REDUCE-ONLY position and pending quantity
+// --------------------------------------------------
+
+if (isReduceOnly) {
+  const positionMode = String(
+    account.positionMode || ""
+  ).trim().toUpperCase();
+
+  if (!["ONE_WAY", "HEDGE"].includes(positionMode)) {
+    throw new Error("Invalid account position mode");
+  }
+
+  let positionWhere = {
+    accountId,
+    symbol,
+    status: "OPEN",
+  };
+
+  if (positionMode === "HEDGE") {
+    const positionSide = String(
+      order.positionSide || ""
+    ).trim().toUpperCase();
+
+    if (!["LONG", "SHORT"].includes(positionSide)) {
+      throw new Error(
+        "Hedge reduce-only order requires valid positionSide"
+      );
+    }
+
+    positionWhere.side = positionSide;
+  }
+
+  const positions = await TradingPosition.findAll({
+    where: positionWhere,
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+
+  if (positions.length !== 1) {
+    throw new Error(
+      "Reduce-only requires exactly one matching OPEN position"
+    );
+  }
+
+  const position = positions[0];
+  const positionQuantity = Number(position.quantity);
+
+  if (
+    !Number.isFinite(positionQuantity) ||
+    positionQuantity <= 0
+  ) {
+    throw new Error("Invalid position quantity");
+  }
+
+  const closeSide =
+    position.side === "LONG" ? "SELL" : "BUY";
+
+  if (order.side !== closeSide) {
+    throw new Error(
+      "Reduce-only order side does not match position closing side"
+    );
+  }
+
+  // Reduce-only orders cannot carry TP/SL.
+  if (
+    effectiveTakeProfit !== null ||
+    effectiveStopLoss !== null
+  ) {
+    throw new Error(
+      "TP/SL cannot be attached to a reduce-only order"
+    );
+  }
+
+  const pendingOrders = await TradingOrder.findAll({
+    where: {
+      accountId,
+      symbol,
+      side: order.side,
+      reduceOnly: true,
+      status: ["OPEN", "PARTIALLY_FILLED"],
+      ...(positionMode === "HEDGE"
+        ? { positionSide: order.positionSide }
+        : {}),
+    },
+    attributes: [
+      "id",
+      "quantity",
+      "filledQuantity",
+    ],
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+
+  const otherPendingQuantity = pendingOrders.reduce(
+    (total, pendingOrder) => {
+      // Exclude the order currently being modified.
+      if (String(pendingOrder.id) === String(order.id)) {
+        return total;
+      }
+
+      const pendingOrderQuantity = Number(
+        pendingOrder.quantity
+      );
+
+      const pendingFilledQuantity = Number(
+        pendingOrder.filledQuantity || 0
+      );
+
+      if (
+        !Number.isFinite(pendingOrderQuantity) ||
+        pendingOrderQuantity <= 0 ||
+        !Number.isFinite(pendingFilledQuantity) ||
+        pendingFilledQuantity < 0 ||
+        pendingFilledQuantity > pendingOrderQuantity
+      ) {
+        throw new Error(
+          "Invalid pending reduce-only order quantity"
+        );
+      }
+
+      return (
+        total +
+        (pendingOrderQuantity - pendingFilledQuantity)
+      );
+    },
+    0
+  );
+
+  if (
+    newRemainingQuantity + otherPendingQuantity >
+    positionQuantity + 0.00000001
+  ) {
+    throw new Error(
+      "Reduce-only orders exceed available position quantity"
+    );
+  }
+}
 
 const oldMargin = isReduceOnly
   ? 0
@@ -329,6 +499,40 @@ await marginTransaction.update(
   { transaction }
 );
 
+// Update saved idempotency response after modification.
+if (order.idempotencyResponse) {
+  const savedData =
+    typeof order.idempotencyResponse === "string"
+      ? JSON.parse(order.idempotencyResponse)
+      : order.idempotencyResponse;
+
+  if (savedData?.response?.order) {
+    Object.assign(savedData.response.order, {
+      price: round(price),
+      quantity: round(quantity),
+      takeProfit:
+        effectiveTakeProfit === null
+          ? null
+          : round(effectiveTakeProfit),
+      stopLoss:
+        effectiveStopLoss === null
+          ? null
+          : round(effectiveStopLoss),
+    });
+
+    if (savedData.response.reservation) {
+      savedData.response.reservation.margin = round(newMargin);
+      savedData.response.reservation.totalRequired = round(newMargin);
+    }
+
+    await order.update(
+      {
+        idempotencyResponse: JSON.stringify(savedData),
+      },
+      { transaction }
+    );
+  }
+}
    
 await transaction.commit();
 

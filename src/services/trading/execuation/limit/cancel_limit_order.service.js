@@ -73,6 +73,11 @@ const price = Number(order.price);
 const leverage = Number(order.leverage);
 
 if (
+  !Number.isFinite(originalQuantity) ||
+  originalQuantity <= 0 ||
+  !Number.isFinite(filledQuantity) ||
+  filledQuantity < 0 ||
+  filledQuantity > originalQuantity + 0.00000001 ||
   !Number.isFinite(remainingQuantity) ||
   remainingQuantity <= 0 ||
   !Number.isFinite(price) ||
@@ -80,19 +85,11 @@ if (
   !Number.isFinite(leverage) ||
   leverage <= 0
 ) {
-  throw new Error("Invalid remaining order quantity or margin values");
+  throw new Error(
+    "Invalid remaining order quantity or margin values"
+  );
 }
 
-const reservedNotional = calculateNotional(
-  remainingQuantity,
-  price
-);
-
-const reservedMargin = order.reduceOnly
-  ? 0
-  : calculateMargin(reservedNotional, leverage);
-
-// Verify original margin reservation in ledger.
 const marginTransaction = await TradingTransaction.findOne({
   where: {
     accountId,
@@ -109,6 +106,31 @@ if (!marginTransaction) {
 }
 
 const recordedMargin = Number(marginTransaction.amount);
+
+if (
+  !Number.isFinite(recordedMargin) ||
+  recordedMargin > 0.00000001
+) {
+  throw new Error("Invalid order margin reservation");
+}
+
+const reservedMargin = Math.abs(recordedMargin);
+
+
+
+console.log("🔍 CANCEL MARGIN DEBUG", {
+  orderId: order.id,
+  originalQuantity,
+  filledQuantity,
+  remainingQuantity,
+  price,
+  leverage,
+  recordedMargin,
+  calculatedReservedMargin: reservedMargin,
+  difference: Number(
+    (Math.abs(recordedMargin) - reservedMargin).toFixed(8)
+  ),
+});
 
 if (
   !Number.isFinite(recordedMargin) ||
@@ -139,10 +161,32 @@ if (
 const newUsedMargin = round(oldUsedMargin - reservedMargin);
   
     // Mark as cancelled inside the same transaction.
-    await order.update(
-      { status: "CANCELLED" },
-      { transaction }
-    );
+   let savedData = null;
+
+if (order.idempotencyResponse) {
+  savedData =
+    typeof order.idempotencyResponse === "string"
+      ? JSON.parse(order.idempotencyResponse)
+      : order.idempotencyResponse;
+
+  if (savedData?.response?.order) {
+    savedData.response.order.status = "CANCELLED";
+    savedData.response.order.filledQuantity = filledQuantity;
+    savedData.response.order.remainingQuantity = remainingQuantity;
+  }
+}
+
+await order.update(
+  {
+    status: "CANCELLED",
+    ...(savedData
+      ? {
+          idempotencyResponse: JSON.stringify(savedData),
+        }
+      : {}),
+  },
+  { transaction }
+);
 
     await account.update(
       {
@@ -154,6 +198,14 @@ const newUsedMargin = round(oldUsedMargin - reservedMargin);
       },
       { transaction }
     );
+
+    await marginTransaction.update(
+  {
+    amount: 0,
+    description: `Margin reservation released for cancelled LIMIT order ${order.symbol}`,
+  },
+  { transaction }
+);
 
     // await TradingTransaction.create(
     //   {

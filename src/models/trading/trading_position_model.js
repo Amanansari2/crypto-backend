@@ -105,6 +105,46 @@ const TradingPosition = sequelize.define(
       field: "stop_loss",
     },
 
+    takeProfitOrderType: {
+  type: DataTypes.ENUM("MARKET", "LIMIT"),
+  allowNull: false,
+  defaultValue: "MARKET",
+  field: "take_profit_order_type",
+},
+
+takeProfitLimitPrice: {
+  type: DataTypes.DECIMAL(30, 8),
+  allowNull: true,
+  field: "take_profit_limit_price",
+},
+
+stopLossOrderType: {
+  type: DataTypes.ENUM("MARKET", "LIMIT"),
+  allowNull: false,
+  defaultValue: "MARKET",
+  field: "stop_loss_order_type",
+},
+
+stopLossLimitPrice: {
+  type: DataTypes.DECIMAL(30, 8),
+  allowNull: true,
+  field: "stop_loss_limit_price",
+},
+
+takeProfitTriggerSource: {
+  type: DataTypes.ENUM("LAST", "MARK", "INDEX"),
+  allowNull: false,
+  defaultValue: "MARK",
+  field: "take_profit_trigger_source",
+},
+
+stopLossTriggerSource: {
+  type: DataTypes.ENUM("LAST", "MARK", "INDEX"),
+  allowNull: false,
+  defaultValue: "MARK",
+  field: "stop_loss_trigger_source",
+},
+
     status: {
       type: DataTypes.ENUM(
         "OPEN",
