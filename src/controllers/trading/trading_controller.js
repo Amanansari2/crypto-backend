@@ -630,7 +630,7 @@ const closePosition = async (req, res) => {
       leverage: position.leverage,
       marginMode: position.marginMode,
 
-      reduceOnly: false,
+      reduceOnly: true,
 
       positionSide:
         positionMode === "HEDGE"

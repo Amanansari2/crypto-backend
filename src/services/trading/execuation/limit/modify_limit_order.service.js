@@ -369,6 +369,19 @@ if (isReduceOnly) {
     0
   );
 
+  console.log("🔍 REDUCE ONLY MODIFY DEBUG", {
+  tradeId,
+  orderId: order.id,
+  orderQuantity: oldQuantity,
+  filledQuantity,
+  requestedQuantity: quantity,
+  newRemainingQuantity,
+  positionQuantity,
+  otherPendingQuantity,
+  totalRequestedClose:
+    newRemainingQuantity + otherPendingQuantity,
+});
+
   if (
     newRemainingQuantity + otherPendingQuantity >
     positionQuantity + 0.00000001

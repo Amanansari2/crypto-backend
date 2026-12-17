@@ -2,6 +2,7 @@
 const {
   TradingAccount,
   TradingPosition,
+  TradingOrder
 } = require("../../../models/trading");
 
 const {
@@ -26,7 +27,7 @@ const validatePositionTpSl = ({
   entryPrice,
   currentPrice,
   takeProfit,
-  stopLoss,
+  stopLoss, 
 }) => {
   if (
     !["LONG", "SHORT"].includes(side) ||
@@ -96,6 +97,89 @@ const validatePositionTpSl = ({
 };
 
 
+const cancelPendingReduceOnlyOrders = async ({
+  accountId,
+  symbol,
+  positionSide,
+  positionMode,
+  transaction,
+  excludeOrderId = null,
+}) => {
+  const where = {
+    accountId,
+    symbol,
+    orderType: "LIMIT",
+    reduceOnly: true,
+    status: ["OPEN", "PARTIALLY_FILLED"],
+  };
+
+  // HEDGE mode: cancel only orders belonging to the closed side.
+  if (positionMode === "HEDGE") {
+    where.positionSide = positionSide;
+  }
+
+  const orders = await TradingOrder.findAll({
+    where,
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+
+  const cancelledOrders = [];
+
+  for (const order of orders) {
+    // Do not cancel the LIMIT order currently being executed.
+    if (
+      excludeOrderId != null &&
+      String(order.id) === String(excludeOrderId)
+    ) {
+      continue;
+    }
+
+    let savedData = null;
+
+    if (order.idempotencyResponse) {
+      savedData =
+        typeof order.idempotencyResponse === "string"
+          ? JSON.parse(order.idempotencyResponse)
+          : order.idempotencyResponse;
+
+      if (savedData?.response?.order) {
+        savedData.response.order.status = "CANCELLED";
+        savedData.response.order.filledQuantity =
+          Number(order.filledQuantity || 0);
+
+        savedData.response.order.remainingQuantity = Number(
+          (
+            Number(order.quantity) -
+            Number(order.filledQuantity || 0)
+          ).toFixed(8)
+        );
+      }
+    }
+
+    await order.update(
+      {
+        status: "CANCELLED",
+        ...(savedData
+          ? {
+              idempotencyResponse: JSON.stringify(savedData),
+            }
+          : {}),
+      },
+      { transaction }
+    );
+
+    cancelledOrders.push({
+      id: order.id,
+      tradeId: order.tradeId,
+      accountId: order.accountId,
+      symbol: order.symbol,
+    });
+  }
+
+  return cancelledOrders;
+};
+
 const createPosition = async ({
   accountId,
   symbol,
@@ -157,6 +241,7 @@ const applyPositionFill = async ({
     takeProfit = undefined,
   stopLoss = undefined,
   transaction,
+    excludeOrderId = null,
 }) => {
   // ------------------------------------------------
   // Transaction validation
@@ -639,6 +724,15 @@ validatePositionTpSl({
     { transaction }
   );
 
+    const cancelledOrders = await cancelPendingReduceOnlyOrders({
+    accountId,
+    symbol,
+    positionSide: position.side,
+    positionMode,
+    transaction,
+    excludeOrderId,
+  });
+
   // ------------------------------------------------
   // Hedge Mode: close selected side only
   // ------------------------------------------------
@@ -652,6 +746,7 @@ validatePositionTpSl({
       releasedMargin,
       additionalMargin: 0,
       netMarginChange: round(-releasedMargin),
+      cancelledOrders,
       fillSegments: [
         {
           positionId: position.id,
@@ -691,8 +786,8 @@ validatePositionTpSl({
       releasedMargin,
       additionalMargin: round(toNumber(reversedPosition.margin)),
       netMarginChange: round(
-  toNumber(reversedPosition.margin) - releasedMargin
-),
+  toNumber(reversedPosition.margin) - releasedMargin),
+  cancelledOrders,
       fillSegments: [
         {
           positionId: position.id,
@@ -722,6 +817,7 @@ validatePositionTpSl({
     releasedMargin,
      additionalMargin: 0,
   netMarginChange: round(-releasedMargin),
+  cancelledOrders,
     fillSegments: [
       {
         positionId: position.id,
@@ -1051,6 +1147,14 @@ String(oppositePosition.marginMode || "").trim().toUpperCase() !== marginMode
     { transaction }
   );
 
+  const cancelledOrders = await cancelPendingReduceOnlyOrders({
+  accountId,
+  symbol,
+  positionSide: selectedPosition.side,
+  positionMode,
+  transaction,
+});
+
   if (oppositePosition) {
     await oppositePosition.update(
       oppositeUpdate,
@@ -1088,6 +1192,7 @@ String(oppositePosition.marginMode || "").trim().toUpperCase() !== marginMode
     releasedMargin,
     additionalMargin,
     netMarginChange: round(additionalMargin - releasedMargin),
+    cancelledOrders,
     fillSegments: [
       {
         positionId: selectedPosition.id,

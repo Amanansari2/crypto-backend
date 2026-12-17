@@ -13,7 +13,7 @@ const {
   const sequelize = require("../../../config/db");
   const marketStream = require("../../../websocket/binance_market_stream.service");
   const {sendToAccount} = require("../../../websocket/trading_client_ws.service");
-  
+
   // Default Futures taker fee
   const FEE_RATE = Number(
     process.env.TRADING_FEE_RATE || 0.0004
@@ -28,6 +28,8 @@ const {
   // const round = (value, decimals = 8) => {
   //   return Number(Number(value).toFixed(decimals));
   // };
+
+const { Op } = require("sequelize");
 
   const {
   round,
@@ -936,6 +938,117 @@ if (lockedProtection) {
   console.log(
     `📴 POSITION CLOSED | ${symbol} | tradeId=${tradeId}`
   );
+
+    // --------------------------------------------------
+  // CANCEL PENDING REDUCE-ONLY LIMIT ORDERS
+  // --------------------------------------------------
+
+  const cleanupTransaction = await sequelize.transaction();
+  const cancelledOrders = [];
+
+  try {
+    const pendingOrders = await TradingOrder.findAll({
+      where: {
+        accountId,
+        symbol,
+        side: expectedCloseSide,
+        reduceOnly: true,
+        orderType: "LIMIT",
+        status: {
+          [Op.in]: ["OPEN", "PARTIALLY_FILLED"],
+        },
+        ...(account.positionMode === "HEDGE"
+          ? { positionSide }
+          : {}),
+      },
+      transaction: cleanupTransaction,
+      lock: cleanupTransaction.LOCK.UPDATE,
+    });
+
+    for (const pendingOrder of pendingOrders) {
+      const filledQuantity = toNumber(
+        pendingOrder.filledQuantity
+      );
+
+      const remainingOrderQuantity = round(
+        toNumber(pendingOrder.quantity) - filledQuantity
+      );
+
+      const savedData = pendingOrder.idempotencyResponse;
+
+      let updatedIdempotencyResponse =
+        pendingOrder.idempotencyResponse;
+
+      if (savedData?.response?.order) {
+        updatedIdempotencyResponse = {
+          ...savedData,
+          response: {
+            ...savedData.response,
+            order: {
+              ...savedData.response.order,
+              status: "CANCELLED",
+              filledQuantity,
+              remainingQuantity: remainingOrderQuantity,
+            },
+          },
+        };
+      }
+
+      await pendingOrder.update(
+        {
+          status: "CANCELLED",
+          idempotencyResponse: updatedIdempotencyResponse,
+        },
+        {
+          transaction: cleanupTransaction,
+        }
+      );
+
+      cancelledOrders.push({
+        id: pendingOrder.id,
+        tradeId: pendingOrder.tradeId,
+      });
+    }
+
+    await cleanupTransaction.commit();
+ } catch (error) {
+  if (!cleanupTransaction.finished) {
+    await cleanupTransaction.rollback();
+  }
+
+  console.error(
+    `❌ REDUCE-ONLY LIMIT CLEANUP FAILED | ${symbol} | positionId=${position.id}`,
+    error
+  );
+}
+  // Notify cancelled orders after DB commit
+  for (const cancelledOrder of cancelledOrders) {
+    sendToAccount(accountId, {
+      type: "LIMIT_ORDER_CANCELLED",
+      accountId,
+      orderId: cancelledOrder.id,
+      tradeId: cancelledOrder.tradeId,
+      positionId: position.id,
+      symbol,
+      status: "CANCELLED",
+      reason: "POSITION_CLOSED",
+      timestamp: Date.now(),
+    });
+  }
+
+ if (cancelledOrders.length > 0) {
+  try {
+    const {
+  syncLimitOrderSymbol,
+} = require("../execuation/limit/limit_order_execution.service");
+    await syncLimitOrderSymbol(symbol);
+  } catch (syncError) {
+    console.error(
+      `❌ LIMIT ORDER SUBSCRIPTION SYNC FAILED | ${symbol}`,
+      syncError
+    );
+  }
+}
 
   try {
     const remainingOpenPositions =

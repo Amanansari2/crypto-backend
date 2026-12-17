@@ -1049,6 +1049,7 @@ const executionMarkPrice =
       takeProfit: lockedOrder.takeProfit,
       stopLoss: lockedOrder.stopLoss,
       transaction,
+      excludeOrderId: lockedOrder.id,
     });
 
     const position = positionResult.position;
@@ -1332,6 +1333,43 @@ await marginTransaction.update(
     // --------------------------------------------------
 
     await transaction.commit();
+
+    // --------------------------------------------------
+// Notify cancelled REDUCE-ONLY orders
+// --------------------------------------------------
+
+const cancelledOrders = positionResult.cancelledOrders || [];
+
+for (const cancelledOrder of cancelledOrders) {
+  try {
+    sendToAccount(cancelledOrder.accountId, {
+      type: "LIMIT_ORDER_CANCELLED",
+      accountId: cancelledOrder.accountId,
+      orderId: cancelledOrder.id,
+      tradeId: cancelledOrder.tradeId,
+      symbol: cancelledOrder.symbol,
+      status: "CANCELLED",
+      reason: "POSITION_CLOSED_OR_REVERSED",
+      timestamp: Date.now(),
+    });
+  } catch (notificationError) {
+    console.error(
+      `❌ REDUCE-ONLY CANCELLATION NOTIFICATION FAILED | orderId=${cancelledOrder.id}`,
+      notificationError.message
+    );
+  }
+}
+
+if (cancelledOrders.length > 0) {
+  try {
+    await syncLimitOrderSymbol(symbol);
+  } catch (syncError) {
+    console.error(
+      `❌ CANCELLED ORDERS SUBSCRIPTION SYNC FAILED | symbol=${symbol}`,
+      syncError.message
+    );
+  }
+}
 
     // Sync symbol subscription after order execution.
 if (

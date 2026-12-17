@@ -1,4 +1,11 @@
 const crypto = require("crypto");
+const { sendToAccount } = require(
+  "../../../../websocket/trading_client_ws.service"
+);
+
+  const { syncLimitOrderSymbol } = require(
+    "../limit/limit_order_execution.service"
+  );
 const {
     TradingAccount,
     TradingOrder,
@@ -11,7 +18,7 @@ const {
   const {
   registerTpSlSymbol,
   releaseTpSlSymbolIfUnused,
-} = require("../../risk/tp_sl_execution.service");
+} = require("../../risk/tp_sl_execution.service"); 
 
   const {
   applyPositionFill,
@@ -1129,6 +1136,45 @@ await idempotencyReservation.update(
   
    commitAttempted = true;
 await transaction.commit();
+
+// --------------------------------------------------
+// Notify cancelled REDUCE-ONLY orders
+// --------------------------------------------------
+
+const cancelledOrders = positionResult.cancelledOrders || [];
+
+if (cancelledOrders.length > 0) {
+  
+
+  for (const cancelledOrder of cancelledOrders) {
+    try {
+      sendToAccount(cancelledOrder.accountId, {
+        type: "LIMIT_ORDER_CANCELLED",
+        accountId: cancelledOrder.accountId,
+        orderId: cancelledOrder.id,
+        tradeId: cancelledOrder.tradeId,
+        symbol: cancelledOrder.symbol,
+        status: "CANCELLED",
+        reason: "POSITION_CLOSED_OR_REVERSED",
+        timestamp: Date.now(),
+      });
+    } catch (notificationError) {
+      console.error(
+        `❌ REDUCE-ONLY CANCELLATION NOTIFICATION FAILED | orderId=${cancelledOrder.id}`,
+        notificationError.message
+      );
+    }
+  }
+
+  try {
+    await syncLimitOrderSymbol(symbol);
+  } catch (syncError) {
+    console.error(
+      `❌ CANCELLED ORDERS SUBSCRIPTION SYNC FAILED | symbol=${symbol}`,
+      syncError.message
+    );
+  }
+}
 
       // ----------------------------------------------
 // Synchronize TP/SL monitoring after commit
