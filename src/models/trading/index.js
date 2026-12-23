@@ -5,6 +5,7 @@ const TradingPosition = require("./trading_position_model");
 const TradingTransaction = require("./trading_transaction_model");
 const TradingIdempotency = require("./trading_idempotency_model");
 const TradingPositionProtection = require("./trading_position_protection_model");
+const TradingRiskTier = require("./trading_risk_tier_model");
 
 // Account → Orders
 TradingAccount.hasMany(TradingOrder, {
@@ -91,4 +92,5 @@ module.exports = {
   TradingPositionProtection,
   TradingTransaction,
   TradingIdempotency,
+  TradingRiskTier,
 };

@@ -14,6 +14,10 @@ const {
   calculateReleasedMargin,
 } = require("../calculations/trading_calculation.service");
 
+const {
+  calculatePositionRiskSnapshot,
+} = require("../risk/position/position_risk.service");
+
 // --------------------------------------------------
 // Helpers
 // --------------------------------------------------
@@ -202,25 +206,45 @@ const createPosition = async ({
 
   const margin = calculateMargin(notional, leverage);
 
-  return TradingPosition.create(
+ const position = await TradingPosition.create(
+  {
+    accountId,
+    symbol,
+    side,
+    quantity: normalizedQuantity,
+    entryPrice: round(price),
+    markPrice: round(markPrice),
+    leverage,
+    marginMode,
+    takeProfit,
+    stopLoss,
+    margin: round(margin),
+    unrealizedPnl: 0,
+    realizedPnl: 0,
+    status: "OPEN",
+  },
+  { transaction }
+);
+
+// Calculate and save ISOLATED liquidation price.
+if (marginMode === "ISOLATED") {
+  const riskSnapshot = await calculatePositionRiskSnapshot({
+    position,
+    markPrice: round(markPrice),
+    transaction,
+  });
+
+  await position.update(
     {
-      accountId,
-      symbol,
-      side,
-      quantity: normalizedQuantity,
-      entryPrice: round(price),
-      markPrice: round(markPrice),
-      leverage,
-      marginMode,
-      takeProfit,
-stopLoss,
-      margin: round(margin),
-      unrealizedPnl: 0,
-      realizedPnl: 0,
-      status: "OPEN",
+      liquidationPrice: riskSnapshot.liquidationPrice ?? null,
     },
     { transaction }
   );
+}
+
+return position;
+
+
 };
 
 // --------------------------------------------------
@@ -353,6 +377,24 @@ stopLoss = normalizeOptionalPrice(stopLoss);
   if (!account) {
     throw new Error("Trading account not found");
   }
+
+
+
+  const accountMarginMode = String(
+  account.marginMode || "ISOLATED"
+).trim().toUpperCase();
+
+if (!["CROSS", "ISOLATED"].includes(accountMarginMode)) {
+  throw new Error("Invalid account margin mode");
+}
+
+if (marginMode !== accountMarginMode) {
+  throw new Error(
+    `Position margin mode must match account margin mode: ${accountMarginMode}`
+  );
+}
+
+marginMode = accountMarginMode;
 
   const positionMode = String(
     account.positionMode || "ONE_WAY"
@@ -570,6 +612,22 @@ validatePositionTpSl({
       { transaction }
     );
 
+    // Recalculate ISOLATED liquidation price after position increase.
+if (position.marginMode === "ISOLATED") {
+  const riskSnapshot = await calculatePositionRiskSnapshot({
+    position,
+    markPrice: round(markPrice),
+    transaction,
+  });
+
+  await position.update(
+    {
+      liquidationPrice: riskSnapshot.liquidationPrice ?? null,
+    },
+    { transaction }
+  );
+}
+
     return {
       action: "INCREASED",
       position,
@@ -654,6 +712,22 @@ validatePositionTpSl({
       },
       { transaction }
     );
+
+    // Recalculate ISOLATED liquidation price after partial close.
+if (position.marginMode === "ISOLATED") {
+  const riskSnapshot = await calculatePositionRiskSnapshot({
+    position,
+    markPrice: round(markPrice),
+    transaction,
+  });
+
+  await position.update(
+    {
+      liquidationPrice: riskSnapshot.liquidationPrice ?? null,
+    },
+    { transaction }
+  );
+}
 
     return {
       action: "REDUCED",
@@ -913,6 +987,14 @@ stopLoss = normalizeOptionalPrice(stopLoss);
     throw new Error("Trading account not found");
   }
 
+  const accountMarginMode = String(
+  account.marginMode || "ISOLATED"
+).trim().toUpperCase();
+
+if (!["CROSS", "ISOLATED"].includes(accountMarginMode)) {
+  throw new Error("Invalid account margin mode");
+}
+
   const positionMode = String(
     account.positionMode || "ONE_WAY"
   ).toUpperCase();
@@ -1000,6 +1082,12 @@ else {
 const marginMode = String(
   selectedPosition.marginMode || ""
 ).trim().toUpperCase();
+
+if (marginMode !== accountMarginMode) {
+  throw new Error(
+    `Position margin mode does not match account margin mode: ${accountMarginMode}`
+  );
+}
 
   if (
     !Number.isFinite(quantity) ||
@@ -1155,14 +1243,30 @@ String(oppositePosition.marginMode || "").trim().toUpperCase() !== marginMode
   transaction,
 });
 
-  if (oppositePosition) {
+ if (oppositePosition) {
+  await oppositePosition.update(
+    oppositeUpdate,
+    { transaction }
+  );
+
+  // Recalculate ISOLATED liquidation price after reverse increase.
+  if (oppositePosition.marginMode === "ISOLATED") {
+    const riskSnapshot = await calculatePositionRiskSnapshot({
+      position: oppositePosition,
+      markPrice: round(markPrice),
+      transaction,
+    });
+
     await oppositePosition.update(
-      oppositeUpdate,
+      {
+        liquidationPrice: riskSnapshot.liquidationPrice ?? null,
+      },
       { transaction }
     );
+  }
 
-    reversedPosition = oppositePosition;
-  } else {
+  reversedPosition = oppositePosition;
+} else {
     // Create a new opposite position.
     reversedPosition = await createPosition({
       accountId,

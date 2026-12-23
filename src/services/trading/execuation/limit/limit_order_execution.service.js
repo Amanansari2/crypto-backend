@@ -32,7 +32,7 @@ const {
 const {
   registerTpSlSymbol,
   releaseTpSlSymbolIfUnused,
-} = require("../../risk/tp_sl_execution.service");
+} = require("../../risk/protection/tp_sl_execution.service");
 
 // --------------------------------------------------
 // State
@@ -618,6 +618,24 @@ if (!Number.isFinite(fee) || fee < 0) {
       );
     }
 
+    const accountMarginMode = String(
+  account.marginMode || "ISOLATED"
+).trim().toUpperCase();
+
+const orderMarginMode = String(
+  lockedOrder.marginMode || ""
+).trim().toUpperCase();
+
+if (!["CROSS", "ISOLATED"].includes(accountMarginMode)) {
+  throw new Error("Invalid account margin mode");
+}
+
+if (orderMarginMode !== accountMarginMode) {
+  throw new Error(
+    `LIMIT order margin mode does not match account margin mode: ${accountMarginMode}`
+  );
+}
+
     // --------------------------------------------------
 // Validate REDUCE-ONLY position before execution
 // --------------------------------------------------
@@ -965,7 +983,7 @@ if (
 // Read and reconcile reserved MARGIN ledger
 // --------------------------------------------------
 
-const marginTransaction = await TradingTransaction.findOne({
+const marginTransactions = await TradingTransaction.findAll({
   where: {
     accountId: lockedOrder.accountId,
     type: "MARGIN",
@@ -976,11 +994,32 @@ const marginTransaction = await TradingTransaction.findOne({
   lock: transaction.LOCK.UPDATE,
 });
 
-if (!marginTransaction) {
+const reservationTransactions = marginTransactions.filter(
+  (item) => {
+    const description = String(item.description || "");
+
+    return (
+      description.startsWith("Margin reserved for LIMIT ") ||
+      description.startsWith(
+        "Margin reservation adjusted for modified LIMIT "
+      ) ||
+      description.startsWith(
+        "No margin reserved for reduce-only LIMIT "
+      ) ||
+      description.startsWith("LIMIT ")
+    );
+  }
+);
+
+if (reservationTransactions.length !== 1) {
   throw new Error(
-    `Reserved MARGIN transaction not found | orderId=${lockedOrder.id}`
+    `Expected exactly one LIMIT margin reservation | orderId=${lockedOrder.id} | found=${reservationTransactions.length}`
   );
 }
+
+const marginTransaction = reservationTransactions[0];
+
+
 
 const previousMarginAmount = Number(marginTransaction.amount);
 

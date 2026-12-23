@@ -31,6 +31,13 @@ const TradingAccount = sequelize.define(
   field: "position_mode",
 },
 
+marginMode: {
+  type: DataTypes.ENUM("CROSS", "ISOLATED"),
+  allowNull: false,
+  defaultValue: "ISOLATED",
+   field: "margin_mode",
+},
+
     balance: {
       type: DataTypes.DECIMAL(30, 8),
       allowNull: false,

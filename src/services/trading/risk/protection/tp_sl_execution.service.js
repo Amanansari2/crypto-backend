@@ -1,17 +1,17 @@
 const {
     TradingPosition,
       TradingPositionProtection,
-  } = require("../../../models/trading");
+  } = require("../../../../models/trading");
   
-  const marketEvents = require("../event/market_event.service");
-  const marketStream = require("../../../websocket/binance_market_stream.service");
-  const { closeTrade } = require("../positions/trade_close.service");
+  const marketEvents = require("../../event/market_event.service");
+  const marketStream = require("../../../../websocket/binance_market_stream.service");
+  const { closeTrade } = require("../../positions/trade_close.service");
   const {
   sendToAccount,
-} = require("../../../websocket/trading_client_ws.service");
+} = require("../../../../websocket/trading_client_ws.service");
   const {
   toNumber,
-} = require("../calculations/trading_calculation.service");
+} = require("../../calculations/trading_calculation.service");
 const restoredTpSlSymbols = new Set();
 const restoredLastTpSlSymbols = new Set();
 const processingPositions = new Set();

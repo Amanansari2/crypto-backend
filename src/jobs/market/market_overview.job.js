@@ -1,10 +1,10 @@
 
 const {
   refreshGlobalMarketData: refreshGlobalMarketDataFromService, cleanupOldMarketCapHistory,
-} = require("../../services/market_overview.service");
+} = require("../../services/common/market_overview.service");
 const {
   getFearGreedData,
-} = require("../../services/fear_greed.service");
+} = require("../../services/common/fear_greed.service");
 
 let refreshInterval = null;
 let isRefreshing = false;

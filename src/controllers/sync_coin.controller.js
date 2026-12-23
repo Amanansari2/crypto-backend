@@ -1,4 +1,4 @@
-const syncCoinService = require("../services/sync_coin.service");
+const syncCoinService = require("../services/common/sync_coin.service");
 const { sendSuccess } = require("../utils/response");
 
 const syncCoins = async (req, res, next) => {

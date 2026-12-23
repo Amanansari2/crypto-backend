@@ -20,6 +20,7 @@ const {
   createPositionProtection,
 modifyPositionProtection,
 cancelPositionProtection,
+switchMarginMode,
 } = require("../../controllers/trading/trading_controller");
 
 const router = express.Router();
@@ -123,6 +124,12 @@ router.put(
 router.delete(
   "/positions/:positionId/protections/:protectionId",
   cancelPositionProtection
+);
+
+
+router.put(
+  "/accounts/:accountId/margin-mode",
+  switchMarginMode
 );
 
 module.exports = router;   

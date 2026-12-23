@@ -98,7 +98,7 @@ const TradingPosition = sequelize.define(
       allowNull: true,
       field: "take_profit",
     },
-
+ 
     stopLoss: {
       type: DataTypes.DECIMAL(30, 8),
       allowNull: true,

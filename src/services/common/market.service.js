@@ -183,11 +183,11 @@
 
 
 
-const Coin = require("../models/coin_model");
-const UserFavorite = require("../models/user_favorite.model");
-const { formatNumber } = require("../utils/number");
-const { get24hrTicker } = require("./binance/binance_market.service");
-const { getTrendingCoins } = require("../utils/trending_score");
+const Coin = require("../../models/coin_model");
+const UserFavorite = require("../../models/user_favorite.model");
+const { formatNumber } = require("../../utils/number");
+const { get24hrTicker } = require("../binance/binance_market.service");
+const { getTrendingCoins } = require("../../utils/trending_score");
 
 const getMergedCoins = async (userId = null) => {
   const [coins, tickers, favorites] = await Promise.all([

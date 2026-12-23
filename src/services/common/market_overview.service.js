@@ -116,8 +116,8 @@
 const axios = require("axios");
 const { Op } = require("sequelize");
 
-const config = require("../config/coingecko");
-const MarketOverviewHistory = require("../models/market_overview.model");
+const config = require("../../config/coingecko");
+const MarketOverviewHistory = require("../../models/market_overview.model");
 
 let globalMarketCache = null;
 let cacheExpiry = 0;

@@ -18,7 +18,7 @@ const {
   const {
   registerTpSlSymbol,
   releaseTpSlSymbolIfUnused,
-} = require("../../risk/tp_sl_execution.service"); 
+} = require("../../risk/protection/tp_sl_execution.service"); 
 
   const {
   applyPositionFill,
@@ -353,6 +353,22 @@ if (leverage > maxLeverage) {
           "Trading account must use USDT"
         );
       }
+
+      const accountMarginMode = String(
+  account.marginMode || "ISOLATED"
+).trim().toUpperCase();
+
+if (!["CROSS", "ISOLATED"].includes(accountMarginMode)) {
+  throw new Error("Invalid account margin mode");
+}
+
+if (marginMode !== accountMarginMode) {
+  throw new Error(
+    `Order margin mode must match account margin mode: ${accountMarginMode}`
+  );
+}
+
+marginMode = accountMarginMode;
 
       const positionMode = String(
   account.positionMode || "ONE_WAY"

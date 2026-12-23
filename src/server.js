@@ -14,7 +14,7 @@ const {
 const {
   startTpSlExecution,
   restoreTpSlSymbols
-} = require("./services/trading/risk/tp_sl_execution.service");
+} = require("./services/trading/risk/protection/tp_sl_execution.service");
  
 const syncBinancePairs = require(
   "./services/binance/binance.sync.service"
@@ -35,7 +35,7 @@ const pnlBroadcast = require(
 
 const {
     verifyEmailConnection
-} = require("./services/email.service");
+} = require("./services/common/email.service");
 
 const {
   fetchAndSaveLeverageLimits,
@@ -59,6 +59,9 @@ const {
 } = require("./services/trading/execuation/limit/limit_order_execution.service");
 
 
+const {
+  startLiquidationMonitor,
+} = require("./services/trading/risk/liquidation/liquidation_monitor.service");
 
 const startServer = async () => {
 
@@ -84,6 +87,7 @@ await startFearGreedJob();
       await startMarketHistoryCleanupJob();
       await syncBinancePairs({useFallback: true});
       await restoreTpSlSymbols();
+      await startLiquidationMonitor();
       await startLimitOrderExecution();
 
      

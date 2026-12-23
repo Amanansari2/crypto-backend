@@ -224,6 +224,22 @@ const placeLimitOrder = async ({
       );
     }
 
+    const accountMarginMode = String(
+  account.marginMode || "ISOLATED"
+).trim().toUpperCase();
+
+if (!["CROSS", "ISOLATED"].includes(accountMarginMode)) {
+  throw new Error("Invalid account margin mode");
+}
+
+if (marginMode !== accountMarginMode) {
+  throw new Error(
+    `Order margin mode must match account margin mode: ${accountMarginMode}`
+  );
+}
+
+marginMode = accountMarginMode;
+
     if (
       String(account.currency)
         .toUpperCase() !== "USDT"

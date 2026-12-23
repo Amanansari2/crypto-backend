@@ -1,5 +1,5 @@
 const axios = require("axios");
-const config = require("../config/coingecko");
+const config = require("../../config/coingecko");
 
 const formatNumber = (num) => {
   if (!num) return "0";

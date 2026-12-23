@@ -1066,7 +1066,7 @@ if (lockedProtection) {
 
     const {
       releaseTpSlSymbolIfUnused,
-    } = require("../risk/tp_sl_execution.service");
+    } = require("../risk/protection/tp_sl_execution.service");
 
     await releaseTpSlSymbolIfUnused(symbol);
 

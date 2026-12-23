@@ -11,7 +11,7 @@ const {
   updateAdditionalProtection,
   cancelAdditionalProtection,
 } = require(
-  "../../services/trading/risk/tp_sl_management.service"
+  "../../services/trading/risk/protection/tp_sl_management.service"
 );
 
 const TradingAccount = require(
@@ -24,6 +24,33 @@ const TradingPosition = require(
 
 const TradingPositionProtection = require(
   "../../models/trading/trading_position_protection_model"
+);
+
+const TradingTransaction = require(
+  "../../models/trading/trading_transaction_model"
+);
+
+const {
+  calculateAccountSnapshot,
+  buildReservedOrders,
+} = require(
+  "../../services/trading/calculations/account_calculation.service"
+);
+
+const marketStream = require(
+  "../../websocket/binance_market_stream.service"
+);
+
+const {
+  calculateAccountRiskSnapshot,
+} = require(
+  "../../services/trading/risk/account/account_risk.service"
+);
+
+const {
+  calculateCrossLiquidationPrice,
+} = require(
+  "../../services/trading/risk/account/cross_liquidation_price.service"
 );
 
 const {
@@ -65,6 +92,7 @@ const Register = require(
 const TradingIdempotency = require(
   "../../models/trading/trading_idempotency_model"
 );
+
 
 const sequelize = require("../../config/db");
 
@@ -389,6 +417,7 @@ const getTradingAccount = async (req, res) => {
         "realizedPnl",
         "totalFees",
         "status",
+        "marginMode",
       ],
     });
 
@@ -399,10 +428,78 @@ const getTradingAccount = async (req, res) => {
       });
     }
 
+    // Fetch all open positions
+const positions = await TradingPosition.findAll({
+  where: {
+    accountId: authenticatedAccountId,
+    status: "OPEN",
+  },
+  attributes: [
+    "marginMode",
+    "margin",
+    "unrealizedPnl",
+    "status",
+  ],
+});
+
+// Fetch active LIMIT orders
+const activeLimitOrders = await TradingOrder.findAll({
+  where: {
+    accountId: authenticatedAccountId,
+    orderType: "LIMIT",
+    status: "OPEN",
+  },
+  attributes: [
+    "id",
+    "orderType",
+    "status",
+    "marginMode",
+  ],
+});
+
+// Fetch margin reservations for active LIMIT orders
+let marginTransactions = [];
+
+if (activeLimitOrders.length > 0) {
+  const orderIds = activeLimitOrders.map((order) => order.id);
+
+  marginTransactions = await TradingTransaction.findAll({
+    where: {
+      accountId: authenticatedAccountId,
+      type: "MARGIN",
+      referenceType: "ORDER",
+      referenceId: orderIds,
+    },
+    attributes: [
+      "type",
+      "referenceType",
+      "referenceId",
+      "amount",
+      "description",
+    ],
+  });
+}
+
+// Build reserved order data
+const reservedOrders = buildReservedOrders({
+  orders: activeLimitOrders,
+  marginTransactions,
+});
+
+// Calculate account margin snapshot
+const marginSnapshot = calculateAccountSnapshot({
+  account,
+  positions,
+  reservedOrders,
+});
+
     return res.status(200).json({
-      success: true,
-      account,
-    });
+  success: true,
+  account: {
+    ...account.toJSON(),
+    marginSnapshot,
+  },
+});
   } catch (error) {
     console.error("❌ Get trading account error:", error.message);
 
@@ -412,6 +509,241 @@ const getTradingAccount = async (req, res) => {
     });
   }
 };
+
+
+const switchMarginMode = async (req, res) => {
+  const transaction = await sequelize.transaction();
+
+  try {
+    const authenticatedAccountId =
+      await getAuthenticatedTradingUid(req.auth.userId);
+
+    if (!authenticatedAccountId) {
+      await transaction.rollback();
+
+      return res.status(403).json({
+        success: false,
+        message: "Trading account not found for this user",
+      });
+    }
+
+    const { accountId } = req.params;
+    const { marginMode } = req.body;
+
+    if (accountId !== authenticatedAccountId) {
+      await transaction.rollback();
+
+      return res.status(403).json({
+        success: false,
+        message: "You are not authorized to access this account",
+      });
+    }
+
+    const normalizedMode = String(marginMode || "")
+      .trim()
+      .toUpperCase();
+
+    if (!["CROSS", "ISOLATED"].includes(normalizedMode)) {
+      await transaction.rollback();
+
+      return res.status(400).json({
+        success: false,
+        message: "Invalid margin mode",
+      });
+    }
+
+    const account = await TradingAccount.findOne({
+      where: {
+        accountId: authenticatedAccountId,
+      },
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+
+    if (!account) {
+      await transaction.rollback();
+
+      return res.status(404).json({
+        success: false,
+        message: "Trading account not found",
+      });
+    }
+
+    if (account.marginMode === normalizedMode) {
+      await transaction.rollback();
+
+      return res.status(400).json({
+        success: false,
+        message: `Account is already in ${normalizedMode} mode`,
+      });
+    }
+
+    const openPositions = await TradingPosition.count({
+      where: {
+        accountId: authenticatedAccountId,
+        status: "OPEN",
+      },
+      transaction,
+    });
+
+    if (openPositions > 0) {
+      await transaction.rollback();
+
+      return res.status(400).json({
+        success: false,
+        message: "Close all open positions before switching margin mode",
+      });
+    }
+
+    const activeLimitOrders = await TradingOrder.count({
+      where: {
+        accountId: authenticatedAccountId,
+        orderType: "LIMIT",
+        status: "OPEN",
+      },
+      transaction,
+    });
+
+    if (activeLimitOrders > 0) {
+      await transaction.rollback();
+
+      return res.status(400).json({
+        success: false,
+        message: "Cancel all active LIMIT orders before switching margin mode",
+      });
+    }
+
+    account.marginMode = normalizedMode;
+
+    await account.save({ transaction });
+
+    await transaction.commit();
+
+    return res.status(200).json({
+      success: true,
+      message: `Margin mode switched to ${normalizedMode}`,
+      marginMode: normalizedMode,
+    });
+  } catch (error) {
+    if (!transaction.finished) {
+      await transaction.rollback();
+    }
+
+    console.error("Switch margin mode error:", error.message);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to switch margin mode",
+    });
+  }
+};
+
+
+
+// const getOpenPositions = async (req, res) => {
+//   try {
+//     const authenticatedAccountId =
+//       await getAuthenticatedTradingUid(req.auth.userId);
+
+//     if (!authenticatedAccountId) {
+//       return res.status(403).json({
+//         success: false,
+//         message: "Trading account not found for this user",
+//       });
+//     }
+
+//     const { accountId } = req.params;
+
+//     if (accountId !== authenticatedAccountId) {
+//       return res.status(403).json({
+//         success: false,
+//         message: "You are not authorized to access this account",
+//       });
+//     }
+
+//     const positions = await TradingPosition.findAll({
+//       where: {
+//         accountId: authenticatedAccountId,
+//         status: "OPEN",
+//       },
+//       order: [["createdAt", "DESC"]],
+//     });
+
+//     const positionIds = positions.map((position) => position.id);
+
+//     const protections = positionIds.length
+//       ? await TradingPositionProtection.findAll({
+//           where: {
+//             positionId: positionIds,
+//             status: "ACTIVE",
+//           },
+//           order: [["createdAt", "ASC"]],
+//         })
+//       : [];
+
+//     const protectionsByPosition = new Map();
+
+//     for (const protection of protections) {
+//       const key = String(protection.positionId);
+
+//       if (!protectionsByPosition.has(key)) {
+//         protectionsByPosition.set(key, []);
+//       }
+
+//       protectionsByPosition.get(key).push(protection.toJSON());
+//     }
+
+//     const formattedPositions = positions.map((position) => {
+//       const positionData = position.toJSON();
+
+//       const activeProtections =
+//         protectionsByPosition.get(String(position.id)) || [];
+
+//       const allocatedQuantity = activeProtections.reduce(
+//         (sum, protection) => sum + Number(protection.quantity || 0),
+//         0
+//       );
+
+//       const totalQuantity = Number(position.quantity || 0);
+
+//       const mainQuantity = Number(
+//         Math.max(0, totalQuantity - allocatedQuantity).toFixed(8)
+//       );
+
+//       return {
+//         ...positionData,
+
+//         mainProtection: {
+//           quantity: mainQuantity,
+//           takeProfit: position.takeProfit,
+//           stopLoss: position.stopLoss,
+
+//           takeProfitOrderType: position.takeProfitOrderType,
+//           takeProfitLimitPrice: position.takeProfitLimitPrice,
+//           stopLossOrderType: position.stopLossOrderType,
+//           stopLossLimitPrice: position.stopLossLimitPrice,
+
+//           takeProfitTriggerSource: position.takeProfitTriggerSource,
+//           stopLossTriggerSource: position.stopLossTriggerSource,
+//         },
+
+//         protections: activeProtections,
+//       };
+//     });
+
+//     return res.status(200).json({
+//       success: true,
+//       positions: formattedPositions,
+//     });
+//   } catch (error) {
+//     console.error("❌ Get open positions error:", error.message);
+
+//     return res.status(400).json({
+//       success: false,
+//       message: error.message,
+//     });
+//   }
+// };
 
 
 
@@ -436,6 +768,10 @@ const getOpenPositions = async (req, res) => {
       });
     }
 
+    // --------------------------------------------------
+    // 1. FETCH OPEN POSITIONS
+    // --------------------------------------------------
+
     const positions = await TradingPosition.findAll({
       where: {
         accountId: authenticatedAccountId,
@@ -443,6 +779,10 @@ const getOpenPositions = async (req, res) => {
       },
       order: [["createdAt", "DESC"]],
     });
+
+    // --------------------------------------------------
+    // 2. FETCH ACTIVE PROTECTIONS
+    // --------------------------------------------------
 
     const positionIds = positions.map((position) => position.id);
 
@@ -468,6 +808,149 @@ const getOpenPositions = async (req, res) => {
       protectionsByPosition.get(key).push(protection.toJSON());
     }
 
+    // --------------------------------------------------
+    // 3. CALCULATE CROSS LIQUIDATION PRICE
+    // --------------------------------------------------
+
+    const crossPositions = positions.filter(
+      (position) =>
+        String(position.marginMode).toUpperCase() === "CROSS"
+    );
+
+    let crossLiquidationPrices = {};
+
+    if (crossPositions.length > 0) {
+      const account = await TradingAccount.findOne({
+        where: {
+          accountId: authenticatedAccountId,
+        },
+      });
+
+      if (!account) {
+        throw new Error("Trading account not found");
+      }
+
+      // Get fresh mark prices for every CROSS symbol.
+      const markPrices = {};
+
+      const crossSymbols = [
+        ...new Set(
+          crossPositions.map((position) =>
+            String(position.symbol).toUpperCase()
+          )
+        ),
+      ];
+
+      for (const symbol of crossSymbols) {
+        const marketData = marketStream.getMarketData(symbol);
+
+        if (
+          !marketData ||
+          !marketStream.isPriceFresh(symbol)
+        ) {
+          throw new Error(
+            `Fresh market data unavailable for ${symbol}`
+          );
+        }
+
+        const markPrice = Number(marketData.markPrice);
+
+        if (!Number.isFinite(markPrice) || markPrice <= 0) {
+          throw new Error(`Invalid mark price for ${symbol}`);
+        }
+
+        markPrices[symbol] = markPrice;
+      }
+
+      // Fetch active LIMIT orders, including partially filled.
+      const activeLimitOrders = await TradingOrder.findAll({
+        where: {
+          accountId: authenticatedAccountId,
+          orderType: "LIMIT",
+          status: ["OPEN", "PARTIALLY_FILLED"],
+        },
+        attributes: [
+          "id",
+          "orderType",
+          "status",
+          "marginMode",
+        ],
+      });
+
+      let marginTransactions = [];
+
+      if (activeLimitOrders.length > 0) {
+        const orderIds = activeLimitOrders.map((order) => order.id);
+
+        marginTransactions = await TradingTransaction.findAll({
+          where: {
+            accountId: authenticatedAccountId,
+            type: "MARGIN",
+            referenceType: "ORDER",
+            referenceId: orderIds,
+          },
+          attributes: [
+            "type",
+            "referenceType",
+            "referenceId",
+            "amount",
+            "description",
+          ],
+        });
+      }
+
+      const reservedOrders = buildReservedOrders({
+        orders: activeLimitOrders,
+        marginTransactions,
+      });
+
+      // Use existing centralized account risk calculation.
+      const accountRisk = await calculateAccountRiskSnapshot({
+        account,
+        positions,
+        reservedOrders,
+        markPrices,
+      });
+
+      console.log("========== CROSS LIQUIDATION DEBUG ==========");
+console.log("Account Balance:", account.balance);
+console.log("Cross Pool Equity:", accountRisk.crossRisk.crossPoolEquity);
+console.log("Mark Prices:", markPrices);
+
+console.log(
+  "CROSS Positions:",
+  accountRisk.positions.filter(
+    (position) => position.marginMode === "CROSS"
+  ).map((position) => ({
+    symbol: position.symbol,
+    side: position.side,
+    quantity: position.quantity,
+    entryPrice: position.entryPrice,
+    maintenanceMargin: position.maintenanceMargin,
+    unrealizedPnl: position.unrealizedPnl,
+  }))
+);
+
+console.log("=============================================");
+
+      // Calculate one shared liquidation price per CROSS symbol.
+      for (const symbol of crossSymbols) {
+        crossLiquidationPrices[symbol] =
+          await calculateCrossLiquidationPrice({
+            symbol,
+            crossPositions: accountRisk.positions.filter(
+              (position) => position.marginMode === "CROSS"
+            ),
+            crossPoolEquity: accountRisk.crossRisk.crossPoolEquity,
+            markPrices,
+          });
+      }
+    }
+
+    // --------------------------------------------------
+    // 4. FORMAT POSITIONS
+    // --------------------------------------------------
+
     const formattedPositions = positions.map((position) => {
       const positionData = position.toJSON();
 
@@ -475,7 +958,8 @@ const getOpenPositions = async (req, res) => {
         protectionsByPosition.get(String(position.id)) || [];
 
       const allocatedQuantity = activeProtections.reduce(
-        (sum, protection) => sum + Number(protection.quantity || 0),
+        (sum, protection) =>
+          sum + Number(protection.quantity || 0),
         0
       );
 
@@ -485,8 +969,17 @@ const getOpenPositions = async (req, res) => {
         Math.max(0, totalQuantity - allocatedQuantity).toFixed(8)
       );
 
+      const isCross =
+        String(position.marginMode).toUpperCase() === "CROSS";
+
       return {
         ...positionData,
+
+        liquidationPrice: isCross
+          ? crossLiquidationPrices[
+              String(position.symbol).toUpperCase()
+            ] ?? null
+          : positionData.liquidationPrice,
 
         mainProtection: {
           quantity: mainQuantity,
@@ -519,10 +1012,6 @@ const getOpenPositions = async (req, res) => {
     });
   }
 };
-
-
-
-
 
 
 
@@ -1569,6 +2058,7 @@ module.exports = {
   createPositionProtection,
 modifyPositionProtection,
 cancelPositionProtection,
+switchMarginMode,
 };
 
 

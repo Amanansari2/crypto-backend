@@ -1,10 +1,10 @@
 
 
 
-const marketService = require("../services/market.service");
+const marketService = require("../services/common/market.service");
 const { sendSuccess } = require("../utils/response");
-const marketOverviewService = require("../services/market_overview.service");
-const fearGreedService = require("../services/fear_greed.service");
+const marketOverviewService = require("../services/common/market_overview.service");
+const fearGreedService = require("../services/common/fear_greed.service");
 
 
 /// 🔵 All Coins (pagination)

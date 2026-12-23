@@ -1,13 +1,13 @@
 
-const { TradingPosition,  TradingPositionProtection, } = require("../../../models/trading");
-const marketStream = require("../../../websocket/binance_market_stream.service");
+const { TradingPosition,  TradingPositionProtection, } = require("../../../../models/trading");
+const marketStream = require("../../../../websocket/binance_market_stream.service");
 const {
   registerTpSlSymbol,
     releaseTpSlSymbolIfUnused,
 } = require("./tp_sl_execution.service");
 const {
   toNumber,
-} = require("../calculations/trading_calculation.service");
+} = require("../../calculations/trading_calculation.service");
 
 /**
  * Set, modify, or remove TP / SL

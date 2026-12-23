@@ -52,6 +52,21 @@ const modifyLimitOrder = async ({
       throw new Error("Quantity must be greater than 0");
     }
 
+   const account = await TradingAccount.findOne({
+  where: {
+    accountId,
+    status: "ACTIVE",
+  },
+  transaction,
+  lock: transaction.LOCK.UPDATE,
+});
+
+    if (!account) {
+      throw new Error("Trading account not found");
+    }
+
+   
+
     const order = await TradingOrder.findOne({
       where: {
         accountId,
@@ -71,18 +86,25 @@ const modifyLimitOrder = async ({
     `Cannot modify order with status ${order.status}`
   );
 }
-    const account = await TradingAccount.findOne({
-  where: {
-    accountId,
-    status: "ACTIVE",
-  },
-  transaction,
-  lock: transaction.LOCK.UPDATE,
-});
+ 
 
-    if (!account) {
-      throw new Error("Trading account not found");
-    }
+ const accountMarginMode = String(
+  account.marginMode || "ISOLATED"
+).trim().toUpperCase();
+
+const orderMarginMode = String(
+  order.marginMode || ""
+).trim().toUpperCase();
+
+if (!["CROSS", "ISOLATED"].includes(accountMarginMode)) {
+  throw new Error("Invalid account margin mode");
+}
+
+if (orderMarginMode !== accountMarginMode) {
+  throw new Error(
+    `LIMIT order margin mode does not match account margin mode: ${accountMarginMode}`
+  );
+}
 
     const pair = await BinancePair.findOne({
       where: { symbol: order.symbol },

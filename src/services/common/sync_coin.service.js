@@ -1,5 +1,5 @@
-const Coin = require("../models/coin_model");
-const { fetchUSDTTradingPairs } = require("./binance/binance.service");
+const Coin = require("../../models/coin_model");
+const { fetchUSDTTradingPairs } = require("../binance/binance.service");
 const { getMarkets } = require("./coingecko.service");
 
 const syncCoins = async () => {

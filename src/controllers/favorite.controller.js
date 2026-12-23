@@ -1,6 +1,6 @@
 const UserFavorite = require("../models/user_favorite.model");
 const Coin = require("../models/coin_model");
-const marketService = require("../services/market.service");
+const marketService = require("../services/common/market.service");
 
 
 // TOGGLE FAVOURITE USING SYMBOL

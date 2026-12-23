@@ -1,5 +1,5 @@
 const sequelize = require("../config/db");
-const { sendEmail } = require("../services/email.service");
+const { sendEmail } = require("../services/common/email.service");
 // POST /api/contact-us
 exports.submitContactMessage = async (req, res, next) => {
     try {
